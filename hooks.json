@@ -1,0 +1,25 @@
+{
+  "mac-control-modifier-guard": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "python3 ./scripts/stop-modifier-guard.py",
+        "timeout": 5
+      }
+    ]
+  },
+  "mac-control-hud-observer": {
+    "PreToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "python3 ./scripts/hud-command-hook.py",
+            "timeout": 3
+          }
+        ]
+      }
+    ]
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "mac-control",
+  "displayName": "Mac Desktop Control (macOS 桌面操控)",
+  "description": "Give local Antigravity eyes and hands on macOS via Peekaboo MCP, CLI-first + GUI-fallback workflow, Retina-aware capture, CJK IME paste protection, CoreGraphics stuck-modifier auto-reset Stop hook, and environment doctor — standalone or paired with feishu-remote for mobile-to-Mac remote control. / 为本机 Antigravity 装上 macOS 桌面操控能力：内置 Peekaboo MCP、CLI 优先策略、Retina 坐标换算、中文输入法防乱码、修饰键卡死自动复位 Hook 与环境体检，也可搭配 feishu-remote 实现手机远程操控电脑。",
+  "version": "1.1.0",
+  "author": {
+    "name": "handais",
+    "url": "https://github.com/handais"
+  },
+  "homepage": "https://github.com/handais/antigravity-mac-control#readme",
+  "repository": "https://github.com/handais/antigravity-mac-control",
+  "license": "MIT",
+  "keywords": ["macos", "desktop", "gui", "peekaboo", "automation", "screenshot"],
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "Run the mac-control doctor script to check macOS permissions, Peekaboo, display scale, and modifier keys (运行 mac-control 体检脚本检查权限、屏幕缩放和修饰键状态)",
+    "Inspect the active Mac app window cleanly via CLI + Retina-safe screenshot without getting stuck on Chinese IME or modifier keys (使用 CLI + 截图安全检查并操作当前 Mac 应用)",
+    "Package the mac-control plugin into a clean shareable zip archive (将 mac-control 插件打包成可分享的 zip 安装包)"
+  ]
+}

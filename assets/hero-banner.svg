@@ -1,0 +1,146 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="320" viewBox="0 0 1200 320" fill="none">
+  <style>
+    .font-sans {
+      font-family: "PingFang SC", -apple-system, BlinkMacSystemFont, "Segoe UI", "Microsoft YaHei", sans-serif;
+    }
+    .font-mono {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
+    }
+    @keyframes auroraFloatA {
+      0%, 100% { transform: translate(0px, 0px) scale(1); opacity: 0.55; }
+      50% { transform: translate(24px, -12px) scale(1.08); opacity: 0.85; }
+    }
+    @keyframes auroraFloatB {
+      0%, 100% { transform: translate(0px, 0px) scale(1); opacity: 0.45; }
+      50% { transform: translate(-22px, 14px) scale(1.1); opacity: 0.75; }
+    }
+    @keyframes pulseDot {
+      0%, 100% { opacity: 1; transform: scale(1); }
+      50% { opacity: 0.45; transform: scale(0.82); }
+    }
+    @keyframes rippleOuter {
+      0% { transform: scale(0.65); opacity: 0.75; }
+      85%, 100% { transform: scale(1.45); opacity: 0; }
+    }
+    @keyframes cursorDrift {
+      0%, 100% { transform: translate(0px, 0px); }
+      50% { transform: translate(6px, -4px); }
+    }
+    .orb-a { transform-origin: 240px 80px; animation: auroraFloatA 9s ease-in-out infinite; }
+    .orb-b { transform-origin: 960px 230px; animation: auroraFloatB 11s ease-in-out infinite; }
+    .live-dot { transform-origin: 830px 64px; animation: pulseDot 2s ease-in-out infinite; }
+    .hud-ripple { transform-origin: 1072px 224px; animation: rippleOuter 2.4s ease-out infinite; }
+    .hud-cursor { animation: cursorDrift 3.6s ease-in-out infinite; }
+  </style>
+
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1200" y2="320" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#060B18"/>
+      <stop offset="50%" stop-color="#0C1429"/>
+      <stop offset="100%" stop-color="#091124"/>
+    </linearGradient>
+    <radialGradient id="orbGradA" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#38BDF8" stop-opacity="0"/>
+    </radialGradient>
+    <radialGradient id="orbGradB" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#818CF8" stop-opacity="0.32"/>
+      <stop offset="100%" stop-color="#818CF8" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="accentGrad" x1="48" y1="54" x2="112" y2="118" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+    <linearGradient id="rimGrad" x1="812" y1="102" x2="1148" y2="288" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#818CF8"/>
+      <stop offset="100%" stop-color="#C084FC"/>
+    </linearGradient>
+    <linearGradient id="glassRim" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0%" stop-color="#FFFFFF" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#FFFFFF" stop-opacity="0.08"/>
+    </linearGradient>
+    <pattern id="dotGrid" width="24" height="24" patternUnits="userSpaceOnUse">
+      <circle cx="2" cy="2" r="1" fill="#64748B" fill-opacity="0.16"/>
+    </pattern>
+  </defs>
+
+  <rect width="1200" height="320" rx="18" fill="url(#bgGrad)"/>
+  <rect width="1200" height="320" rx="18" fill="url(#dotGrid)"/>
+  <circle class="orb-a" cx="240" cy="80" r="240" fill="url(#orbGradA)"/>
+  <circle class="orb-b" cx="960" cy="230" r="250" fill="url(#orbGradB)"/>
+  <rect x="0.75" y="0.75" width="1198.5" height="318.5" rx="17.5" stroke="#FFFFFF" stroke-opacity="0.12" stroke-width="1.5"/>
+
+  <!-- Left Logo Icon -->
+  <rect x="52" y="52" width="68" height="68" rx="18" fill="#0B1220" stroke="url(#accentGrad)" stroke-width="2.5"/>
+  <rect x="65" y="65" width="42" height="28" rx="5" stroke="url(#accentGrad)" stroke-width="2.5" fill="#0F172A"/>
+  <path d="M80 93h12l2 8H78l2-8z" fill="url(#accentGrad)" opacity="0.85"/>
+  <rect x="74" y="100" width="24" height="3.5" rx="1.75" fill="url(#accentGrad)"/>
+  <path d="M84 74l13 7.5-5.5 1.8 3.2 6.4-2.8 1.4-3.2-6.4-4.7 3.3V74z" fill="#F8FAFC"/>
+
+  <!-- Brand & Subtitle -->
+  <text x="138" y="82" fill="#F8FAFC" font-size="36" font-weight="700" class="font-sans">Mac Desktop Control</text>
+  <text x="138" y="114" fill="#94A3B8" font-size="16" class="font-mono">mac-control · Antigravity Plugin for macOS</text>
+
+  <!-- Live Status Pill -->
+  <rect x="812" y="48" width="336" height="32" rx="16" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <circle class="live-dot" cx="830" cy="64" r="4.5" fill="#10B981"/>
+  <text x="844" y="69" fill="#E2E8F0" font-size="13" class="font-sans">Paired with feishu-remote · macOS Native</text>
+
+  <!-- Tagline -->
+  <text x="52" y="168" fill="#E2E8F0" font-size="22" font-weight="600" class="font-sans">为 Antigravity 装上「眼和手」—— CLI 优先 · Retina 坐标 · 原生 HUD</text>
+  <text x="52" y="200" fill="#94A3B8" font-size="15" class="font-sans">原生应用 CLI 优先执行，GUI 兜底自动换算 Retina 2x 像素，搭配毛玻璃灵动岛 HUD 与修饰键防卡死 Hook。</text>
+
+  <!-- Feature Chips -->
+  <rect x="52" y="232" width="152" height="34" rx="10" fill="#0F172A" stroke="#38BDF8" stroke-opacity="0.35"/>
+  <text x="72" y="254" fill="#E0F2FE" font-size="13.5" class="font-sans">⚡ CLI 优先工作流</text>
+
+  <rect x="218" y="232" width="166" height="34" rx="10" fill="#0F172A" stroke="#818CF8" stroke-opacity="0.35"/>
+  <text x="236" y="254" fill="#E0E7FF" font-size="13.5" class="font-sans">📐 Retina 2x 坐标</text>
+
+  <rect x="398" y="232" width="162" height="34" rx="10" fill="#0F172A" stroke="#34D399" stroke-opacity="0.35"/>
+  <text x="416" y="254" fill="#D1FAE5" font-size="13.5" class="font-sans">✨ 毛玻璃系统 HUD</text>
+
+  <rect x="574" y="232" width="184" height="34" rx="10" fill="#0F172A" stroke="#FBBF24" stroke-opacity="0.35"/>
+  <text x="592" y="254" fill="#FEF3C7" font-size="13.5" class="font-sans">🛡️ 修饰键 &amp; TCC 护栏</text>
+
+  <!-- Right Native HUD Mockup Card -->
+  <rect x="812" y="100" width="336" height="188" rx="14" fill="#080F1E" stroke="url(#rimGrad)" stroke-opacity="0.7" stroke-width="1.5"/>
+
+  <!-- Top Frosted Dynamic Island Pill -->
+  <rect x="896" y="110" width="168" height="28" rx="14" fill="#121826" fill-opacity="0.92" stroke="url(#glassRim)" stroke-width="1"/>
+  <circle cx="912" cy="124" r="8" fill="#38BDF8" fill-opacity="0.18" stroke="#38BDF8" stroke-opacity="0.35" stroke-width="0.75"/>
+  <path d="M910 120l5 3-2.2.8 1.2 2.4-1.2.6-1.2-2.4-1.6 1.2V120z" fill="#38BDF8"/>
+  <text x="927" y="128" fill="#F8FAFC" font-size="11.5" font-weight="600" class="font-sans">单击</text>
+  <text x="954" y="128" fill="#FFFFFF" fill-opacity="0.36" font-size="11.5" class="font-sans">·</text>
+  <text x="964" y="128" fill="#FFFFFF" fill-opacity="0.74" font-size="11" class="font-mono">(960, 520)</text>
+  <circle cx="1050" cy="124" r="3" fill="#38BDF8"/>
+
+  <!-- Generic macOS App Window -->
+  <rect x="836" y="148" width="288" height="104" rx="10" fill="#0F172A" stroke="#334155"/>
+  <circle cx="852" cy="161" r="3.5" fill="#EF4444" fill-opacity="0.75"/>
+  <circle cx="864" cy="161" r="3.5" fill="#F59E0B" fill-opacity="0.75"/>
+  <circle cx="876" cy="161" r="3.5" fill="#10B981" fill-opacity="0.75"/>
+  <rect x="852" y="176" width="144" height="8" rx="4" fill="#1E293B"/>
+  <rect x="852" y="192" width="102" height="8" rx="4" fill="#1E293B"/>
+  <rect x="852" y="212" width="84" height="24" rx="7" fill="#1E293B" stroke="#475569"/>
+  <rect x="948" y="212" width="160" height="24" rx="7" fill="#0284C7" fill-opacity="0.22" stroke="#38BDF8" stroke-opacity="0.65"/>
+  <text x="964" y="228" fill="#E0F2FE" font-size="11" class="font-sans">Confirm Action</text>
+
+  <!-- Soft Concentric Click Ripple -->
+  <circle class="hud-ripple" cx="1072" cy="224" r="18" stroke="#38BDF8" stroke-width="1.4" fill="#38BDF8" fill-opacity="0.10"/>
+  <circle cx="1072" cy="224" r="9" stroke="#38BDF8" stroke-width="1.4" fill="none" stroke-opacity="0.8"/>
+  <g class="hud-cursor">
+    <path d="M1070 222l14 8-5.5 1.8 3.2 6.4-2.8 1.4-3.2-6.4-4.5 3.6V222z" fill="#F8FAFC" stroke="#0F172A" stroke-width="1.4"/>
+  </g>
+
+  <!-- Bottom Miniature Frosted Keycap Pill -->
+  <rect x="916" y="258" width="128" height="24" rx="9" fill="#121826" fill-opacity="0.92" stroke="url(#glassRim)" stroke-width="0.9"/>
+  <rect x="926" y="262" width="20" height="16" rx="4.5" fill="#FFFFFF" fill-opacity="0.14" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="0.75"/>
+  <text x="931" y="274" fill="#F8FAFC" font-size="10" class="font-sans">⌘</text>
+  <rect x="952" y="262" width="20" height="16" rx="4.5" fill="#FFFFFF" fill-opacity="0.14" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="0.75"/>
+  <text x="957" y="274" fill="#F8FAFC" font-size="10" class="font-sans">⇧</text>
+  <rect x="978" y="262" width="20" height="16" rx="4.5" fill="#FFFFFF" fill-opacity="0.14" stroke="#FFFFFF" stroke-opacity="0.24" stroke-width="0.75"/>
+  <text x="984" y="274" fill="#F8FAFC" font-size="10" class="font-sans">K</text>
+  <text x="1006" y="274" fill="#94A3B8" font-size="9.5" class="font-mono">HUD</text>
+</svg>
