@@ -11,12 +11,19 @@
 
 **简体中文** · [English Documentation](./README_EN.md) · [更新日志](./CHANGELOG.md)
 
-[✨ 核心亮点](#-核心亮点feature-bento-grid) · [🏗️ 架构与安全](#-架构与安全边界) · [🤖 AI 一键部署](#-交给-ai-一键自动部署agent-quickstart) · [🔧 运维与验证](#-手动快速验证与-hud-控制) · [🔗 联动飞书远程](#-黄金搭档搭配-feishu-remote-远程控桌面) · [📦 分享打包](#-打包分享给朋友)
+</div>
+
+# Antigravity Mac Control — Google Antigravity（反重力）macOS 桌面操控与 Computer Use 插件
+
+<div align="center">
+
+[✨ 核心亮点](#-核心亮点feature-bento-grid) · [⚖️ 方案对比](#-方案对比为什么用-mac-control) · [🏗️ 架构与安全](#-架构与安全边界) · [🤖 AI 一键部署](#-交给-ai-一键自动部署agent-quickstart) · [❓ 常见问题](#-常见问题faq) · [🔗 联动飞书远程](#-黄金搭档搭配-feishu-remote-远程控桌面) · [📦 分享打包](#-打包分享给朋友)
 
 </div>
 
 > **CLI 优先 · Retina 自适应 · 原生透明 HUD · 零泄密安全边界**  
-> 为本机 **Antigravity** 装上「眼和手」，安全操控 macOS 桌面应用；单独使用即可自动化操作与验证 Mac 软件，搭配 [**`feishu-remote`**](https://github.com/handais/antigravity-feishu-remote) 更可直接升级为 **手机飞书远程控 Mac 桌面**。  
+> **`antigravity-mac-control`** 是面向 **Google Antigravity（反重力、`agy`）** 的开源 **macOS Computer Use / GUI Agent** 桌面操控插件，集成了 **Peekaboo MCP**、CLI 优先决策流、Retina 2x 截屏坐标换算、中文输入法防乱码（`click + paste`）、原生无焦点 **Swift 透明 HUD** 与修饰键防卡死 Hook；搭配 [**`feishu-remote`**](https://github.com/handais/antigravity-feishu-remote) 可直接实现 **手机飞书远程控 Mac 桌面**。  
+> **TL;DR (English)**: *`antigravity-mac-control` is a **macOS Computer Use** and GUI automation plugin for **Google Antigravity (`agy`)**. It combines a **CLI-first + Peekaboo MCP** workflow, Retina 2x `scaleX` coordinate conversion, CJK IME paste protection, a click-through redacted **Swift HUD overlay**, and an automatic stuck-modifier `Stop` hook.*  
 > 插件目录零凭证、零个人路径；HUD 粘贴提示严格脱敏，仅展示字符数。
 
 ---
@@ -55,6 +62,18 @@
     </td>
   </tr>
 </table>
+
+---
+
+## ⚖️ 方案对比：为什么用 `mac-control`？
+
+| 对比维度 | 纯视觉截图 GUI Agent | 传统 AppleScript / 快捷指令 | **`antigravity-mac-control`** |
+|---|---|---|---|
+| **执行稳定性** | 任何状态读取都要截屏识别点击，慢且易点偏 | 仅限少数支持脚本词典的 App | **CLI 优先 + `/browser` + Peekaboo MCP 兜底**，稳定且快 |
+| **Retina 2x 坐标精度** | 物理像素与逻辑点混淆，常在 2x 屏点偏一半 | 不涉及精确视觉坐标反馈 | `capture.sh` 自动返回 **`pixelWidth` / `logicalWidth` / `scaleX`** |
+| **中文 / CJK 输入法** | `type` 敲字触发拼音候选框，URL/代码必乱码 | 常因聚焦窗口切换失效 | 强制使用 **`click + paste` 原子写入**并自动还原剪贴板 |
+| **桌面实时可观测性** | 无反馈或弹窗抢焦点，经常被 AI 自己截进图里 | 无统一动作反馈 | **原生 Swift 透明 HUD**（鼠标穿透、不抢焦点、截屏前瞬时隐身、粘贴仅显字数） |
+| **安全护栏与收尾** | 易把 `⌘`/`⇧` 留在按下状态，点 Dock 变打开 Finder | 缺少系统弹窗 / 2FA 红线约束 | **`Stop` Hook 自动复位修饰键** + 严禁绕过 TCC / 登录 / 2FA |
 
 ---
 
@@ -173,6 +192,30 @@ python3 -m unittest discover -s ~/.gemini/config/plugins/mac-control/tests -v
 ```
 
 默认输出到 `dist/mac-control-<version>.zip`（已在 `.gitignore` 中忽略，适合直接上传到 GitHub Releases）。
+
+---
+
+## ❓ 常见问题（FAQ）
+
+### 为什么 macOS Computer Use / GUI Agent 经常点偏？`mac-control` 怎么解决 Retina 2x 坐标偏移？
+
+macOS 内建 Retina 显示器上，`screencapture` 导出的 PNG 是 **物理像素（如 2880×1800）**，而窗口辅助功能点击坐标是 **逻辑点（如 1440×900）**。`mac-control` 的 `capture.sh` 会在截屏后自动测量并输出 `pixelWidth`、`logicalWidth` 与 `scaleX`，引导 AI 按逻辑坐标换算后再点击，避免 2 倍缩放点偏。
+
+### 中文输入法开启时 AI 自动输入为什么容易乱码或吞字？
+
+在中文/日文/韩文输入法处于激活状态时，直接发送 `type` 逐字击键会被 IME 拦截进拼音候选框，导致代码、命令或 URL 残缺。`mac-control` 在技能规范里强制改为 **`click + paste`**：先聚焦目标输入框，再用系统剪贴板原子粘贴后恢复用户原剪贴板。
+
+### 自动化操作完 Mac 后出现 `Command` / `Shift` 键卡死（点 Dock 变成打开 Finder）怎么办？
+
+这是模拟组合键时 `KeyUp` 偶发丢失的典型问题。`mac-control` 自带两层保障：每次任务结束由 `Stop` 钩子自动执行 `reset-modifiers.py` 经 CoreGraphics 复位 `⌘ / ⇧ / ⌃ / ⌥`；平时也可以随时手动运行 `python3 scripts/reset-modifiers.py --check` 排查。
+
+### 需要开启哪些 macOS 隐私权限？AI 会擅自点击权限弹窗或登录二维码吗？
+
+仅需在 **系统设置 → 隐私与安全性** 为宿主终端 / Antigravity 开启 **屏幕录制** 与 **辅助功能** 两项权限。插件内的 `rules/AGENTS.md` 明确规定：遇到 macOS TCC 权限弹窗、登录/扫码、2FA 或验证码时 **必须立刻停下来交给你亲自完成**，绝不自动点击或绕过。
+
+### 如何配合手机飞书远程操控 Mac 桌面？
+
+将本插件与同作者的 [**`antigravity-feishu-remote`**](https://github.com/handais/antigravity-feishu-remote) 一起安装即可：你在手机飞书发送「操作某个 Mac 应用并截图给我」，本机 Antigravity 通过 `mac-control` 完成操作与 Retina 截屏，再调用 `feishu-remote` 的 `feishu_send_file` 工具把高清截图回传到手机。
 
 ---
 

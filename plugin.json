@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "mac-control",
   "displayName": "Mac Desktop Control (macOS 桌面操控)",
-  "description": "Give local Antigravity eyes and hands on macOS via Peekaboo MCP, CLI-first + GUI-fallback workflow, Retina-aware capture, CJK IME paste protection, CoreGraphics stuck-modifier auto-reset Stop hook, and environment doctor — standalone or paired with feishu-remote for mobile-to-Mac remote control. / 为本机 Antigravity 装上 macOS 桌面操控能力：内置 Peekaboo MCP、CLI 优先策略、Retina 坐标换算、中文输入法防乱码、修饰键卡死自动复位 Hook 与环境体检，也可搭配 feishu-remote 实现手机远程操控电脑。",
+  "description": "macOS Computer Use & GUI Agent plugin for Google Antigravity (反重力 / agy): Peekaboo MCP, CLI-first + GUI-fallback workflow, Retina 2x coordinate capture, CJK IME safe paste, click-through Swift HUD, and stuck-modifier Stop hook — standalone or paired with feishu-remote. / Google Antigravity（反重力）macOS 桌面操控与 Computer Use 插件：CLI 优先 + Peekaboo MCP、Retina 2x 坐标换算、中文输入法防乱码、原生 Swift 透明 HUD 与修饰键自动复位。",
   "version": "1.1.0",
   "author": {
     "name": "handais",
@@ -11,7 +11,21 @@
   "homepage": "https://github.com/handais/antigravity-mac-control#readme",
   "repository": "https://github.com/handais/antigravity-mac-control",
   "license": "MIT",
-  "keywords": ["macos", "desktop", "gui", "peekaboo", "automation", "screenshot"],
+  "keywords": [
+    "macos",
+    "computer-use",
+    "gui-agent",
+    "google-antigravity",
+    "antigravity-plugin",
+    "desktop-automation",
+    "mcp",
+    "mcp-server",
+    "peekaboo",
+    "retina",
+    "cjk-ime",
+    "swift-hud",
+    "screenshot"
+  ],
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Run the mac-control doctor script to check macOS permissions, Peekaboo, display scale, and modifier keys (运行 mac-control 体检脚本检查权限、屏幕缩放和修饰键状态)",

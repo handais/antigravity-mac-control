@@ -13,7 +13,9 @@
 
 </div>
 
-Give your local **Antigravity** eyes and hands on **macOS**—combining a deterministic **CLI-first, GUI-fallback** workflow, Retina 2x coordinate-safe capture, CJK IME paste protection, a native click-through **Swift HUD overlay**, a CoreGraphics stuck-modifier auto-reset `Stop` hook, and seamless pairing with [**`feishu-remote`**](https://github.com/handais/antigravity-feishu-remote) for mobile-to-Mac remote control.
+# Antigravity Mac Control — macOS Computer Use & Desktop Automation Plugin for Google Antigravity
+
+Give your local **Google Antigravity (`agy`)** reliable eyes and hands for **macOS Computer Use** and desktop GUI automation—combining a deterministic **CLI-first, GUI-fallback** workflow (`obsidian-cli`, `open -a`, `/browser` + Peekaboo MCP), Retina 2x coordinate-safe capture (`scaleX`), CJK IME paste protection, a native click-through **Swift HUD overlay**, a CoreGraphics stuck-modifier auto-reset `Stop` hook, and seamless pairing with [**`feishu-remote`**](https://github.com/handais/antigravity-feishu-remote) for mobile-to-Mac remote control.
 
 ---
 
@@ -118,6 +120,40 @@ Pair `mac-control` with [**`antigravity-feishu-remote`**](https://github.com/han
 ```
 
 Builds a clean `dist/mac-control-<version>.zip` excluding `.git`, `.github`, `tests`, `__pycache__`, `.DS_Store`, and README banner SVGs.
+
+---
+
+## Comparison: Why `antigravity-mac-control`?
+
+| Dimension | Vision-Only GUI Agents | AppleScript / Shortcuts | **`antigravity-mac-control`** |
+|---|---|---|---|
+| **Execution Reliability** | Screenshots every step, slow and brittle | Limited to scriptable apps | **CLI-first + `/browser` + Peekaboo MCP fallback** |
+| **Retina 2x Accuracy** | Mixes physical pixels and logical points | No visual coordinate loop | `capture.sh` outputs **`pixelWidth` / `logicalWidth` / `scaleX`** |
+| **CJK IME Input Safety** | `type` corrupts code & URLs under Chinese/Japanese IME | Focus-sensitive | Enforces atomic **`click + paste`** & restores clipboard |
+| **Visual Feedback & Privacy** | No overlay or popups steal focus / pollute screenshots | None | **Native Swift HUD** (`ignoresMouseEvents`, `.none` capture privacy, redacted length-only paste pills) |
+| **Post-Run Safety** | Virtual `⌘`/`⇧` keys can stay stuck down | No system-gate guardrails | **`Stop` hook resets stuck modifiers** & forbids bypassing TCC / 2FA / CAPTCHAs |
+
+---
+
+## FAQ
+
+### Why do macOS Computer Use agents often misclick on Retina displays?
+
+On Retina Macs, `screencapture` produces images in physical pixels (e.g., `2880×1800`) whereas Accessibility click events expect logical points (e.g., `1440×900`). `scripts/capture.sh` computes `pixelWidth`, `logicalWidth`, and `scaleX` on every screenshot so coordinates scale accurately.
+
+### Why does typing fail when a Chinese / Japanese / Korean (CJK) IME is active?
+
+Simulated keystrokes via `type` get intercepted by active CJK IME pre-edit buffers, garbling code or URLs. `mac-control` avoids key-by-key typing and uses **atomic `click + paste`** while preserving clipboard state.
+
+### How does `mac-control` prevent stuck Command / Shift keys after GUI automation?
+
+The `Stop` lifecycle hook runs `scripts/reset-modifiers.py` via CoreGraphics at the end of each turn to verify and release stuck `Command`, `Shift`, `Control`, and `Option` keys automatically.
+
+### How can I control my Mac desktop from Feishu or Lark on my phone?
+
+Pair `mac-control` with [**`antigravity-feishu-remote`**](https://github.com/handais/antigravity-feishu-remote). Send a desktop instruction from mobile Feishu, let Antigravity drive the Mac app via `mac-control`, and receive the captured Retina screenshot directly in Feishu via `feishu_send_file`.
+
+---
 
 ## Acknowledgments
 
