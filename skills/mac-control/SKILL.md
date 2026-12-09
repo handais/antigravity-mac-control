@@ -49,7 +49,8 @@ python3 ~/.gemini/config/plugins/mac-control/scripts/doctor.py --json
   ~/.gemini/config/plugins/mac-control/scripts/capture.sh /path/to/scratch/screen.png
   ```
   For multi-monitor setups, pass `--display <n>` (e.g., `--display 2`, mapped to `screencapture -D <n>`).
-- Inspect the returned JSON (`pixelWidth`, `pixelHeight`, `logicalWidth`, `logicalHeight`, `scaleX`, `scaleY`) and view the PNG with `read_file`:
+- By default, primary full-screen captures automatically downsample Retina 2x captures to logical 1x (`scaleX == 1.0`, ~75% fewer pixels and direct 1:1 `peekaboo click` coordinates) using cached display geometry. Pass `--raw` if full native Retina pixels are explicitly needed.
+- Inspect the returned JSON (`pixelWidth`, `pixelHeight`, `logicalWidth`, `logicalHeight`, `scaleX`, `scaleY`, `resampled`) and view the PNG with `read_file`:
   - **1x / scaled 1:1 display (`scaleX == 1.0`)**: pixel coordinates in the image equal `peekaboo click` coordinates directly.
   - **Retina 2x display (`scaleX == 2.0`)**: divide full-screen image pixel coordinates by `scaleX` / `scaleY`:
     ```text
@@ -80,6 +81,10 @@ python3 ~/.gemini/config/plugins/mac-control/scripts/doctor.py --json
 - **Un-minimize Dock windows with `open -a`**: Dock-minimized windows (especially Electron apps such as Obsidian) may still be reported as `ON-SCREEN` by `peekaboo list`, fail `peekaboo window focus`, and remain minimized in the Dock after `peekaboo app focus`. Run `open -a "<AppName>"` first to reliably un-minimize and bring the window to the foreground.
 - **Move/focus windows by title substring**: Use `peekaboo window` matching a stable title substring rather than assuming a numeric `window_id`, and move the target window clear of overlays before clicking.
 - **Re-capture before small targets**: Web pages and desktop apps often inject delayed top banners or toolbars that shift vertical (`y`) coordinates by ~30–60 px. Take a fresh `capture.sh` screenshot right after transitions settle before clicking small controls.
+- **Long-running keep-awake (`caffeinate`)**: Never launch `caffeinate` with `run_command(..., IsDaemon=true)` (it leaves a perpetually `RUNNING` step that stalls `agy --output-format stream-json` progress streaming and stacks duplicate processes). Use a single-shot detached command instead:
+  ```bash
+  pgrep -x caffeinate >/dev/null || nohup caffeinate -di -t 3600 >/dev/null 2>&1 &
+  ```
 
 ---
 

@@ -73,6 +73,14 @@ class TestPluginManifestAndStructure(unittest.TestCase):
                 mode = os.stat(os.path.join(SCRIPTS_DIR, fn)).st_mode
                 self.assertTrue(mode & stat.S_IXUSR, f"Script not executable: {fn}")
 
+    def test_capture_script_syntax_and_flags(self):
+        cap = os.path.join(SCRIPTS_DIR, "capture.sh")
+        syn = subprocess.run(["sh", "-n", cap], capture_output=True, text=True)
+        self.assertEqual(syn.returncode, 0, syn.stderr)
+        hlp = subprocess.run([cap, "--help"], capture_output=True, text=True)
+        self.assertEqual(hlp.returncode, 2)
+        self.assertIn("--raw", hlp.stderr)
+
 
 class TestHudHelpersAndPrivacy(unittest.TestCase):
     @classmethod

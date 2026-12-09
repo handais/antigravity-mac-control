@@ -1,45 +1,40 @@
 #!/usr/bin/env python3
 """Antigravity Stop hook: silently release stuck macOS modifier keys if needed."""
 
-import importlib.util
-import os
-import sys
+import importlib.util, os, socket, sys
+
+_SESSION_END_DGRAM = b'{"event":"session_end","title":"\xe2\x9c\x93 \xe6\x93\x8d\xe6\x8e\xa7\xe5\xae\x8c\xe6\x88\x90","status":"done"}'
 
 
 def _drain_stdin():
-    if sys.stdin is None or sys.stdin.isatty():
-        return
-    try:
-        sys.stdin.read()
-    except Exception:
-        pass
+    if sys.stdin is not None and not sys.stdin.isatty():
+        try:
+            sys.stdin.read()
+        except Exception:
+            pass
 
 
 def _load_reset_module():
-    target = os.path.join(os.path.dirname(os.path.abspath(__file__)), "reset-modifiers.py")
-    spec = importlib.util.spec_from_file_location("reset_modifiers", target)
+    spec = importlib.util.spec_from_file_location("reset_modifiers", os.path.join(os.path.dirname(os.path.abspath(__file__)), "reset-modifiers.py"))
     if spec is None or spec.loader is None:
         return None
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
 
 
 def _notify_hud_session_end():
-    hud_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "hud.py")
-    cache_base = os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache")
-    sock_path = os.path.join(cache_base, "antigravity-mac-control", "hud.sock")
-    if not os.path.exists(sock_path) or not os.path.isfile(hud_path):
+    if os.environ.get("MAC_CONTROL_HUD", "").strip().lower() in ("0", "false", "off", "no"):
         return
-    spec = importlib.util.spec_from_file_location("mac_control_hud", hud_path)
-    if spec is None or spec.loader is None:
+    sock_path = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "antigravity-mac-control", "hud.sock")
+    if not os.path.exists(sock_path):
         return
-    hud_mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(hud_mod)
-    hud_mod.send_raw_event(
-        {"event": "session_end", "title": "✓ 操控完成", "status": "done"},
-        start_if_needed=False,
-    )
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+    try:
+        sock.setblocking(False)
+        sock.sendto(_SESSION_END_DGRAM, sock_path)
+    finally:
+        sock.close()
 
 
 def main():
