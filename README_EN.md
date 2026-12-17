@@ -13,9 +13,9 @@
 
 </div>
 
-# Antigravity Mac Control — macOS Computer Use & Desktop Automation Plugin for Google Antigravity
+# Antigravity Mac Control — Background macOS Computer Use & Desktop Automation MCP Plugin
 
-Give your local **Google Antigravity (`agy`)** reliable eyes and hands for **macOS Computer Use** and desktop GUI automation—combining a deterministic **CLI-first, GUI-fallback** workflow (`obsidian-cli`, `open -a`, `/browser` + Peekaboo MCP), Retina 2x coordinate-safe capture (`scaleX`), CJK IME paste protection, a native click-through **Swift HUD overlay**, a CoreGraphics stuck-modifier auto-reset `Stop` hook, and seamless pairing with [**`feishu-remote`**](https://github.com/handais/antigravity-feishu-remote) for mobile-to-Mac remote control.
+**`antigravity-mac-control` v2.0** gives **Google Antigravity (`agy`)**, **Claude Code**, **Cursor**, and any MCP client a **non-disruptive, high-speed macOS Computer Use** layer. Combining a native Swift background MCP engine (`ScreenCaptureKit` ~94ms in-memory JPEG capture even for occluded windows, zero-focus `AXUIElement` actions, `CGEvent.postToPid` background input with chunked Unicode for CJK IME safety, and a single-turn `batch` tool) with a **CLI-first** workflow, polite user-yield `Peekaboo` fallback, quiet click-through **Swift HUD overlay**, and a CoreGraphics stuck-modifier `Stop` hook—it pairs natively with [**`antigravity-feishu-remote`**](https://github.com/handais/antigravity-feishu-remote) for mobile-to-Mac remote control without interrupting your desktop work.
 
 ---
 
@@ -125,19 +125,53 @@ Builds a clean `dist/mac-control-<version>.zip` excluding `.git`, `.github`, `te
 
 ---
 
-## Comparison: Why `antigravity-mac-control`?
+## v2.0 Measured Latency Benchmarks (Apple Silicon macOS)
 
-| Dimension | Vision-Only GUI Agents | AppleScript / Shortcuts | **`antigravity-mac-control`** |
+| Operation | v1.1 | v2.0 | Speedup / Savings |
 |---|---|---|---|
-| **Execution Reliability** | Screenshots every step, slow and brittle | Limited to scriptable apps | **CLI-first + `/browser` + Peekaboo MCP fallback** |
-| **Retina 2x Accuracy** | Mixes physical pixels and logical points | No visual coordinate loop | `capture.sh` outputs **`pixelWidth` / `logicalWidth` / `scaleX`** |
-| **CJK IME Input Safety** | `type` corrupts code & URLs under Chinese/Japanese IME | Focus-sensitive | Enforces atomic **`click + paste`** & restores clipboard |
-| **Visual Feedback & Privacy** | No overlay or popups steal focus / pollute screenshots | None | **Native Swift HUD** (`ignoresMouseEvents`, `.none` capture privacy, redacted length-only paste pills) |
-| **Post-Run Safety** | Virtual `⌘`/`⇧` keys can stay stuck down | No system-gate guardrails | **`Stop` hook resets stuck modifiers** & forbids bypassing TCC / 2FA / CAPTCHAs |
+| **Window enumeration** | `156.0 ms` (`peekaboo list`) | **`15.1 ms`** (`native:windows`) | **10.3x faster** |
+| **Visual inspection turn** | `413.1 ms` PNG + extra `read_file` turn | **`93.9 ms` / `323 KB`** (`native:capture` inline JPEG) | **4.4x faster + 1 fewer LLM turn** |
+| **AX tree lookup** | Full-screen screenshot required | **`59.6 ms`** (`native:ax_tree`, 30 nodes) | **0 screenshots / 0 cursor move** |
+| **Disk screenshot (`capture.sh`)** | `413.1 ms` / `1,443 KB` (PNG) | **`183.4 ms` / `348 KB`** (`--jpeg`) | **2.25x faster / 4.1x smaller** |
+| **`PreToolUse` hook (non-GUI cmd)** | `16.9 ms` (Python cold start) | **`5.2 ms`** (shell fast filter) | **3.2x faster** |
+| **`Stop` hook (no GUI activity)** | `37.2 ms` | **`17.5 ms`** (stat-first short-circuit) | **2.1x faster** |
+
+### Using `mac-control_native` in Other MCP Clients (Claude Code, Cursor, Codex)
+
+```json
+{
+  "mcpServers": {
+    "mac-control-native": {
+      "command": "/bin/sh",
+      "args": ["~/.gemini/config/plugins/mac-control/scripts/run-native-mcp.sh"]
+    }
+  }
+}
+```
+
+---
+
+## Comparison: Why `antigravity-mac-control` v2.0?
+
+| Dimension | Foreground Vision Agents | Browser-Only Automation (`/browser`) | **`antigravity-mac-control` v2.0** |
+|---|---|---|---|
+| **Background Non-Interference** | Hijacks cursor, focus & active Space | Web tabs only | **`AXUIElement` + `CGEvent.postToPid`**, plus **polite user-yield** on fallback |
+| **End-to-End Speed** | Separate screenshot + `read_file` every step | No native macOS UI | **`batch` + inline `ScreenCaptureKit` JPEG** in 1 MCP turn (~94ms capture) |
+| **Native App Support** | Brittle across Retina 2x & CJK IME | Cannot touch Obsidian, Finder, Xcode, etc. | **CLI-first + `AX` + `ScreenCaptureKit` + `Peekaboo`** |
+| **Client Portability** | Coupled to one proprietary app | Coupled to one IDE/App | **Standard stdio MCP** (Antigravity, `agy` CLI, Claude Code, Cursor) |
+| **Safety & Privacy** | Can leave `⌘`/`⇧` stuck; leaks pasted text | No OS modifier guard | **`AXSecureTextField` & HUD length-only redaction** + `Stop` modifier reset |
 
 ---
 
 ## FAQ
+
+### How does `antigravity-mac-control` v2.0 operate macOS apps in the background without hijacking my mouse or focus?
+
+v2.0 uses a 4-tier routing strategy: **① Native CLI / `/browser`** → **② `AXUIElement` (`ax_tree` + `ax_action`)** to press buttons or set values without moving the cursor or touching the clipboard → **③ `ScreenCaptureKit` + `CGEvent.postToPid` (`bg_input`)** to capture even occluded background windows and deliver clicks, scrolls, hotkeys, and chunked Unicode text straight to the target PID without raising windows or stealing focus → **④ `Peekaboo` foreground fallback** guarded by `CGEventSourceSecondsSinceLastEventType` polite user-yield and optional `hud.py quiet` pill-only mode.
+
+### How is `antigravity-mac-control` different from Google Antigravity's built-in `/browser` or upstream Peekaboo?
+
+`/browser` only automates web pages, whereas `mac-control` automates native macOS apps (`Obsidian`, `Finder`, `Xcode`, Electron clients, etc.). Compared to calling raw upstream `Peekaboo`, `mac-control` v2.0 adds a **native Swift background engine** (`ScreenCaptureKit`, `AXUIElement`, `postToPid`, `batch`), **1x Retina/JPEG auto-resampling**, **CJK IME protection**, **polite user-yield**, a **privacy-redacted Swift HUD**, and **`Stop` hook modifier cleanup**—all usable from `agy` CLI, Claude Code, Cursor, or remotely via `antigravity-feishu-remote`.
 
 ### Why do macOS Computer Use agents often misclick on Retina displays?
 

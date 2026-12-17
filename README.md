@@ -21,10 +21,10 @@
 
 </div>
 
-> **CLI 优先 · Retina 自适应 · 原生透明 HUD · 零泄密安全边界**  
-> **`antigravity-mac-control`** 是面向 **Google Antigravity（反重力、`agy`）** 的开源 **macOS Computer Use / GUI Agent** 桌面操控插件，集成了 **Peekaboo MCP**、CLI 优先决策流、Retina 2x 截屏坐标换算、中文输入法防乱码（`click + paste`）、原生无焦点 **Swift 透明 HUD** 与修饰键防卡死 Hook；搭配 [**`feishu-remote`**](https://github.com/handais/antigravity-feishu-remote) 可直接实现 **手机飞书远程控 Mac 桌面**。  
-> **TL;DR (English)**: *`antigravity-mac-control` is a **macOS Computer Use** and GUI automation plugin for **Google Antigravity (`agy`)**. It combines a **CLI-first + Peekaboo MCP** workflow, Retina 2x `scaleX` coordinate conversion, CJK IME paste protection, a click-through redacted **Swift HUD overlay**, and an automatic stuck-modifier `Stop` hook.*  
-> 插件目录零凭证、零个人路径；HUD 粘贴提示严格脱敏，仅展示字符数。
+> **后台零打扰 · 94ms 原生抓帧 · 双引擎路由 · 零泄密安全边界**  
+> **`antigravity-mac-control` v2.0** 是面向 **Google Antigravity（反重力、`agy` CLI）**、**Claude Code**、**Cursor** 等通用 MCP 客户端的开源 **macOS 后台 Computer Use / 桌面操控插件**。内置纯 Swift 原生后台引擎（`mac-control_native`：**`ScreenCaptureKit` ~94ms 后台抓帧直返**、`AXUIElement` 无焦点点击/设值、`CGEvent.postToPid` 后台输入 + 分片 Unicode 免疫中文输入法、`batch` 单轮复合动作），搭配人机礼让 `Peekaboo` 兜底与安静模式（`quiet`）透明 HUD；联合 [**`antigravity-feishu-remote`**](https://github.com/handais/antigravity-feishu-remote) 可直接在手机飞书里后台控 Mac，不打断你正在电脑上的工作。  
+> **TL;DR (English)**: *`antigravity-mac-control` v2.0 is an open-source **background macOS Computer Use** MCP plugin for **Google Antigravity (`agy`)**, **Claude Code**, and **Cursor**. Its native Swift engine combines ~94ms in-memory `ScreenCaptureKit` capture (even for occluded windows), zero-focus `AXUIElement` actions, `CGEvent.postToPid` background input (CJK IME safe), a single-turn `batch` tool, polite user-yield + quiet Swift HUD, and seamless mobile-to-Mac pairing with [`antigravity-feishu-remote`](https://github.com/handais/antigravity-feishu-remote).*  
+> 插件目录零凭证、零个人路径；`AXSecureTextField` 与 HUD 粘贴提示严格脱敏，仅展示字符数。
 
 ---
 
@@ -33,47 +33,60 @@
 <table>
   <tr>
     <td width="50%" valign="top">
-      <h3>⚡ CLI 优先 + GUI 兜底决策树</h3>
-      能用原生 CLI（如 Obsidian 官方 CLI、<code>open -a</code>、<code>defaults</code>）或内置 <code>/browser</code> 完成的状态变更与日志读取，绝不盲点界面；把 Peekaboo GUI 与截图留给无 CLI 操作和像素级验收。
+      <h3>🫥 原生 Swift 后台引擎（0 抢鼠标 / 0 切焦点）</h3>
+      <code>mac-control_native</code> 通过 <code>AXUIElement</code> 直接点按/填值，或用 <code>CGEvent.postToPid</code> 向后台进程投递点击、滚轮、快捷键与分片 Unicode 文本——不移动物理光标、不置顶窗口、不碰剪贴板，<code>AXSecureTextField</code> 自动脱敏为 <code>[REDACTED]</code>。
     </td>
     <td width="50%" valign="top">
-      <h3>📐 Retina 自适应截屏与坐标自动换算</h3>
-      封装 <code>capture.sh</code>（直调 <code>/usr/sbin/screencapture -x</code>），主屏默认自动降采样至逻辑 1x（<code>scaleX == 1.0</code> 1:1 对齐点击坐标，可用 <code>--raw</code> 保留原生 2x 像素），支持 <code>--window-app</code> 与多屏 <code>--display</code> 坐标偏移提示，避免 <code>peekaboo see</code> 超时与点击偏移。
-    </td>
-  </tr>
-  <tr>
-    <td width="50%" valign="top">
-      <h3>🈯 中文输入法防乱码（IME Safe）</h3>
-      明确规避在中文/日文/韩文输入法激活时用 <code>type</code> 逐字敲代码或 URL，改用 <code>click + paste</code> 原子写入并恢复原剪贴板，彻底告别输入法吞字与错字。
-    </td>
-    <td width="50%" valign="top">
-      <h3>✨ 原生 Swift 无焦点透明 HUD</h3>
-      内置 <code>MacControlHUD.swift</code>：发光屏幕边框、顶部状态胶囊、点击/移动波纹、拖拽箭头、按键气泡与截屏闪光；鼠标穿透、不抢焦点、截屏前瞬时隐身，且粘贴内容严格脱敏只显示字符数。
+      <h3>⚡ 94ms ScreenCaptureKit 抓帧 &amp; <code>batch</code> 批处理</h3>
+      <code>native:capture</code> 内存中直抓后台/被遮挡窗口并内联返回 1x JPEG 与逻辑坐标，省去 <code>read_file</code> 整轮往返；<code>batch</code> 将多步点击/输入/等待 + 结尾截图合为 <strong>1 次调用</strong>，端到端提速 2~4 倍。
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <h3>🛡️ 修饰键防卡死 &amp; TCC 安全护栏</h3>
-      <code>Stop</code> Hook 在每次任务收尾自动检测并复位卡住的 <code>⌘ / ⇧ / ⌃ / ⌥</code> 修饰键；内置规则严禁 AI 点击或绕过系统权限弹窗、登录扫码、2FA 或验证码。
+      <h3>🧭 4 级决策路由 &amp; 中文输入法免疫</h3>
+      <strong>CLI / <code>/browser</code> → <code>native</code> 后台直控 → <code>capture.sh --jpeg</code> → <code>Peekaboo</code> 前台兜底</strong>。分片 Unicode 输入与 <code>click + paste</code> 原子写入彻底告别中文/日文/韩文输入法吞字乱码；<code>capture.sh --jpeg</code> 比 PNG 小 4.1 倍、快 2.25 倍。
     </td>
     <td width="50%" valign="top">
-      <h3>📱 联动 <code>feishu-remote</code> 远程控电脑</h3>
-      在手机飞书下达「操作电脑 / 截图发我」指令后，本机 Antigravity 通过 <code>mac-control</code> 完成交互与截屏，再用 <code>feishu_send_file</code> 将高清桌面截图直接回传手机。
+      <h3>✨ 原生无焦点 HUD（支持 <code>quiet</code> 安静模式）</h3>
+      内置 <code>MacControlHUD.swift</code>：<code>ignoresMouseEvents</code> 鼠标穿透、<code>.accessory</code> 不抢焦点、<code>sharingType = .none</code> 截屏隐身，并支持 <code>hud.py quiet</code> 仅显示顶部轻量胶囊，去除全屏边框与闪光。
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <h3>🤝 人机礼让 · 修饰键复位 · TCC 安全护栏</h3>
+      <code>peekaboo-mcp-proxy.py</code> 在前台操作前检测 <code>CGEventSourceSecondsSinceLastEventType</code>，你正在键鼠输入时自动礼让；<code>Stop</code> Hook 自动复位卡住的 <code>⌘ / ⇧ / ⌃ / ⌥</code>，严格禁止绕过 TCC、登录扫码、2FA 与验证码。
+    </td>
+    <td width="50%" valign="top">
+      <h3>📱 联动 <code>feishu-remote</code> 手机飞书后台控 Mac</h3>
+      配合同作者的 <a href="https://github.com/handais/antigravity-feishu-remote"><code>antigravity-feishu-remote</code></a>，人在外用手机飞书下达指令，本机通过 <code>mac-control</code> 在后台操控应用，并用 <code>feishu_send_file</code> 把高清截图回传手机。
     </td>
   </tr>
 </table>
 
 ---
 
-## ⚖️ 方案对比：为什么用 `mac-control`？
+## 📊 v2.0 实测性能基准（Apple Silicon macOS）
 
-| 对比维度 | 纯视觉截图 GUI Agent | 传统 AppleScript / 快捷指令 | **`antigravity-mac-control`** |
+| 能力项 | v1.1 实测 | v2.0 实测 | 提升效果 |
 |---|---|---|---|
-| **执行稳定性** | 任何状态读取都要截屏识别点击，慢且易点偏 | 仅限少数支持脚本词典的 App | **CLI 优先 + `/browser` + Peekaboo MCP 兜底**，稳定且快 |
-| **Retina 2x 坐标精度** | 物理像素与逻辑点混淆，常在 2x 屏点偏一半 | 不涉及精确视觉坐标反馈 | `capture.sh` 自动返回 **`pixelWidth` / `logicalWidth` / `scaleX`** |
-| **中文 / CJK 输入法** | `type` 敲字触发拼音候选框，URL/代码必乱码 | 常因聚焦窗口切换失效 | 强制使用 **`click + paste` 原子写入**并自动还原剪贴板 |
-| **桌面实时可观测性** | 无反馈或弹窗抢焦点，经常被 AI 自己截进图里 | 无统一动作反馈 | **原生 Swift 透明 HUD**（鼠标穿透、不抢焦点、截屏前瞬时隐身、粘贴仅显字数） |
-| **安全护栏与收尾** | 易把 `⌘`/`⇧` 留在按下状态，点 Dock 变打开 Finder | 缺少系统弹窗 / 2FA 红线约束 | **`Stop` Hook 自动复位修饰键** + 严禁绕过 TCC / 登录 / 2FA |
+| **窗口列表枚举** | `156.0 ms`（`peekaboo list`） | **`15.1 ms`**（`native:windows`） | **快 10.3x** |
+| **AI 看图闭环** | `413.1 ms` 存 PNG + 再调 `read_file` 多 1 轮 LLM | **`93.9 ms` / `323 KB`**（`native:capture` 内联直返） | **快 4.4x + 少 1 轮推理** |
+| **控件树读取** | 必须先截全屏再视觉猜坐标 | **`59.6 ms`**（`native:ax_tree` 30 节点） | **0 截屏 / 0 鼠标移动** |
+| **落盘截屏（发飞书等）** | `413.1 ms` / `1,443 KB`（PNG） | **`183.4 ms` / `348 KB`**（`capture.sh --jpeg`） | **快 2.25x / 小 4.1x** |
+| **`PreToolUse` Hook（普通命令）** | `16.9 ms`（每次冷启 Python） | **`5.2 ms`**（Shell 快筛短路） | **快 3.2x** |
+| **`Stop` Hook（无 GUI 操作）** | `37.2 ms`（加载全量 `hud.py`） | **`17.5 ms`**（直检标记文件） | **快 2.1x** |
+
+---
+
+## ⚖️ 方案对比：为什么用 `mac-control` v2.0？
+
+| 对比维度 | 纯视觉前台 GUI Agent | 仅限网页的 `/browser` | **`antigravity-mac-control` v2.0** |
+|---|---|---|---|
+| **是否打扰桌面工作** | 全局 `CGEventPost` 抢鼠标、切前台窗口 | 不碰原生桌面软件 | **`AX` + `postToPid` 后台直控**，前台兜底带 **人机礼让** |
+| **多步执行效率** | 每步“截屏→看图→点一下”，轮次多且慢 | 仅限浏览器 DOM | **`batch` 复合动作 + `capture` 直返 JPEG**，1 轮顶多轮 |
+| **原生 Mac 软件覆盖** | 支持但易受 Retina 2x / 中文输入法影响 | 不支持 Obsidian / 微信 / Finder 等客户端 | **CLI 优先 + `AXUIElement` + `ScreenCaptureKit` + `Peekaboo`** |
+| **客户端通用性** | 多绑定单一桌面 App | 绑定特定 IDE/App | **标准 stdio MCP**（Antigravity / `agy` CLI / Claude Code / Cursor 通用） |
+| **安全与防误操作** | 易卡死 `⌘`/`⇧`；明文日志风险 | 无系统级修饰键复位 | **`AXSecureTextField` 与 HUD 脱敏** + `Stop` 复位修饰键 + TCC 红线 |
 
 ---
 
@@ -130,8 +143,20 @@ https://github.com/handais/antigravity-mac-control
    ```bash
    agy plugin validate ~/.gemini/config/plugins/mac-control --strict --json
    ```
-   - 期望 `"findings": []` 且加载 `1` Skill / `1` Rule / `1` MCP / `2` Hooks。
-5. **全局 MCP 去重提醒**：
+   - 期望 `"findings": []` 且加载 `1` Skill / `1` Rule / `2` MCP（`native` & `peekaboo`）/ `2` Hooks。
+5. **通用 MCP 客户端接入（Claude Code / Cursor / Codex 等）**：
+   即使不使用 Antigravity 插件机制，也可以把 `mac-control_native` 作为独立标准 stdio MCP Server 接入任意支持 MCP 的客户端：
+   ```json
+   {
+     "mcpServers": {
+       "mac-control-native": {
+         "command": "/bin/sh",
+         "args": ["~/.gemini/config/plugins/mac-control/scripts/run-native-mcp.sh"]
+       }
+     }
+   }
+   ```
+6. **全局 MCP 去重提醒**：
    若 `~/.gemini/config/mcp_config.json` 中以前手动配过全局 `peekaboo`，`doctor.py` 会提示 `"duplicateGlobalPeekabooMcp": true`，可按需删掉全局配置里的重复项，统一由本插件托管。
 
 ---
@@ -199,6 +224,14 @@ python3 -m unittest discover -s ~/.gemini/config/plugins/mac-control/tests -v
 ---
 
 ## ❓ 常见问题（FAQ）
+
+### `mac-control` v2.0 怎么做到后台操控 Mac 不打扰我正常使用电脑？
+
+v2.0 采用四级分层路线：**① 原生 CLI / `/browser`**（完全无界面操作）→ **② `AXUIElement` 控件树**（直接调用 `AXPress` / `AXSetValue` 操作后台控件，不动鼠标、不改剪贴板）→ **③ `ScreenCaptureKit` + `CGEvent.postToPid`**（对被遮挡的后台窗口抓帧，并将点击、滚轮、快捷键和分片 Unicode 文本直接投递到目标进程 PID，不移动物理光标也不置顶窗口）→ **④ `Peekaboo` 前台兜底**（执行前检测 `CGEventSourceSecondsSinceLastEventType` 礼让正在键鼠输入的用户，配合 `hud.py quiet` 去除全屏视觉干扰）。
+
+### Google Antigravity 已有 `/browser` 和预览版桌面能力，为什么还需要 `antigravity-mac-control`？
+
+官方 `/browser` 仅覆盖网页而不控制本地原生 Mac 客户端；官方桌面端 Computer Use 仍在逐步演进且绑定特定客户端。`antigravity-mac-control` 是**纯开源、本地可审计、零外部黑盒服务的标准 MCP 插件**：不仅能在 `agy` CLI、Antigravity App、Claude Code、Cursor 等任意 MCP 客户端即插即用，还专门针对中文开发者的 **Retina 2x 坐标精度、CJK 输入法防乱码、隐私脱敏与飞书远程联动** 做了深度工程打磨。
 
 ### 为什么 macOS Computer Use / GUI Agent 经常点偏？`mac-control` 怎么解决 Retina 2x 坐标偏移？
 
