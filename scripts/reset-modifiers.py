@@ -16,10 +16,10 @@ else:
 
 
 def read_modifier_state():
-    """Return raw HID event source flags and decoded modifier booleans."""
+    """Return raw HID + CombinedSession event source flags and decoded modifier booleans."""
     if sys.platform != "darwin" or _CG is None:
         return 0, {name: False for name, _, _ in MODIFIERS}
-    flags = _CG.CGEventSourceFlagsState(1)
+    flags = _CG.CGEventSourceFlagsState(1) | _CG.CGEventSourceFlagsState(0)
     return flags, {name: bool(flags & mask) for name, mask, _ in MODIFIERS}
 
 

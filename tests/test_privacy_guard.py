@@ -1,5 +1,6 @@
 """Repository-wide privacy and credential guard tests for mac-control."""
 
+import json
 import os
 import re
 import unittest
@@ -59,6 +60,15 @@ class TestPrivacyGuard(unittest.TestCase):
                                 findings.append(f"{rel}:{lineno} [{rname}]")
 
         self.assertEqual(findings, [], "Privacy/credential leaks detected:\n" + "\n".join(findings))
+
+    def test_mcp_prefix_within_tool_budget(self):
+        with open(os.path.join(REPO_ROOT, "plugin.json"), encoding="utf-8") as f:
+            plugin_name = json.load(f)["name"]
+        with open(os.path.join(REPO_ROOT, "mcp_config.json"), encoding="utf-8") as f:
+            servers = json.load(f).get("mcpServers", {})
+        for server_name in servers:
+            prefix = f"mcp_{plugin_name}_{server_name}_"
+            self.assertLessEqual(len(prefix), 38, f"MCP prefix too long ({len(prefix)}): {prefix}")
 
 
 if __name__ == "__main__":

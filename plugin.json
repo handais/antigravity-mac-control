@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "mac-control",
   "displayName": "Mac Desktop Control (macOS 桌面操控)",
-  "description": "macOS Computer Use & GUI Agent plugin for Google Antigravity (反重力 / agy): Peekaboo MCP, CLI-first + GUI-fallback workflow, Retina 2x coordinate capture, CJK IME safe paste, click-through Swift HUD, and stuck-modifier Stop hook — standalone or paired with feishu-remote. / Google Antigravity（反重力）macOS 桌面操控与 Computer Use 插件：CLI 优先 + Peekaboo MCP、Retina 2x 坐标换算、中文输入法防乱码、原生 Swift 透明 HUD 与修饰键自动复位。",
-  "version": "1.1.0",
+  "description": "High-speed & non-disruptive macOS Computer Use plugin for Google Antigravity (反重力 / agy): native Swift ScreenCaptureKit + AXUIElement + PID background input engine, batch tool, polite foreground Peekaboo fallback, Retina 1x/JPEG capture, quiet Swift HUD, and stuck-modifier Stop hook. / Google Antigravity（反重力）macOS 后台无打扰与极速桌面操控插件：原生 Swift ScreenCaptureKit 抓帧、AXUIElement 无焦点操控、PID 后台输入、复合批处理、人机礼让与安静模式 HUD。",
+  "version": "2.0.0",
   "author": {
     "name": "handais",
     "url": "https://github.com/handais"
@@ -24,7 +24,11 @@
     "retina",
     "cjk-ime",
     "swift-hud",
-    "screenshot"
+    "screenshot",
+    "background-computer-use",
+    "screencapturekit",
+    "accessibility",
+    "axuielement"
   ],
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

@@ -15,14 +15,25 @@ All bundled helper scripts live in `../../scripts/` relative to this skill file 
 
 ---
 
-## Step 0: CLI-First Decision Tree
+## Step 0: 4-Tier Non-Disruptive Decision Tree
 
-Before moving the mouse or capturing pixels, check whether a deterministic non-GUI interface exists:
+Before moving the physical mouse or interrupting the user's active window, follow this priority order:
 
-1. **Web pages & consoles**: Use Antigravity's built-in `/browser` tool when available before automating Chrome pixels.
-2. **Apps with an official CLI**: Prefer the app's native CLI for actions, state reload, and error logs, and reserve GUI automation for visual layout verification and clicks that have no CLI command (see [references/app-cli-cheatsheet.md](./references/app-cli-cheatsheet.md)):
-   - Example: Obsidian (`/Applications/Obsidian.app/Contents/MacOS/obsidian-cli` — **never** the outdated Homebrew `/opt/homebrew/bin/obsidian-cli` wrapper), `open -a "<App>" "<url-or-file>"`, `defaults read`, `osascript` only where TCC permits.
-3. **Rule of thumb**: **CLI executes state changes and reads logs; GUI + screenshot verifies pixels.**
+1. **Tier 1 — Native CLI & `/browser`**:
+   - **Web pages & consoles**: Use Antigravity's built-in `/browser` tool when available before touching desktop GUI.
+   - **Apps with an official CLI**: Prefer the app's native CLI for actions, state reload, and error logs (see [references/app-cli-cheatsheet.md](./references/app-cli-cheatsheet.md)), e.g. Obsidian (`/Applications/Obsidian.app/Contents/MacOS/obsidian-cli` — never the outdated Homebrew `/opt/homebrew/bin/obsidian-cli`), `open -a "<App>" "<url-or-file>"`, `defaults read`.
+2. **Tier 2 — Native Background MCP Engine (`mac-control_native`) [Preferred GUI Path]**:
+   - Use `mac-control_native` tools first — they execute in-process in Swift without stealing window focus, hijacking the cursor, or writing temp files:
+     - `windows`: `<10ms` `CGWindowList` lookup (`windowId`, `pid`, `bounds`, `frontmostApp`).
+     - `ax_tree` → `ax_action`: Inspect sparse `AXUIElement` trees and click/fill background controls directly (`press`, `set_value`, `confirm`, `show_menu`) with **zero cursor movement** and **zero clipboard touch**.
+     - `bg_input`: Route `click`/`double_click`/`right_click`/`scroll`/`type`/`key` directly to a background `pid` (`CGEvent.postToPid`, chunked Unicode typing bypasses CJK IME), or pass `fallback_foreground: true` for polite human-yield + focus/cursor restoration.
+     - `capture`: High-speed `ScreenCaptureKit` capture (even occluded background windows) returning inline base64 JPEG + logical coordinate metadata in **1 single tool turn** (no `read_file` round-trip needed!).
+     - `batch`: Chain multiple `ax_action` / `bg_input` / `sleep` steps + optional `capture_after` in **1 single LLM round-trip**.
+3. **Tier 3 — `capture.sh --jpeg` (File-Based Capture)**:
+   - Use `~/.gemini/config/plugins/mac-control/scripts/capture.sh --jpeg /path/to/out.jpg` whenever an on-disk image file is required (e.g. delivering screenshots via `feishu_send_file`).
+4. **Tier 4 — Foreground `mac-control_peekaboo` Fallback**:
+   - Reserve `mac-control_peekaboo` for apps/canvases that reject background `AX` and `postToPid` events. The proxy automatically waits briefly if the user is actively typing/mousing (`MAC_CONTROL_POLITE_YIELD=1`) and resets stuck modifiers via the `Stop` hook.
+   - **Rule of thumb**: **CLI / `ax_action` / `bg_input` executes silently; `native:capture` / `batch` verifies in 1 turn.**
 
 ---
 
@@ -43,12 +54,11 @@ python3 ~/.gemini/config/plugins/mac-control/scripts/doctor.py --json
 
 ## Step 2: Retina-Safe Screenshots & Coordinate Mapping
 
-- **Prefer `capture.sh` + `read_file` over `peekaboo see`**: `SCScreenshotManager.captureImage` used by `peekaboo see` can time out on certain display setups, whereas `/usr/sbin/screencapture -x` (invoked directly from `/bin/sh` by `capture.sh` without a Python wrapper, so macOS TCC attributes capture to the authorized host rather than `Python.framework`) is fast and reliable.
-- Run:
+- **Prefer `native:capture` (inline) or `capture.sh --jpeg` + `read_file` over `peekaboo see`**: `SCScreenshotManager.captureImage` inside `mac-control_native` returns a compact 1x JPEG + metadata in a single MCP response (~100ms, even for occluded background windows). When a saved file is needed, run:
   ```bash
-  ~/.gemini/config/plugins/mac-control/scripts/capture.sh /path/to/scratch/screen.png
+  ~/.gemini/config/plugins/mac-control/scripts/capture.sh --jpeg /path/to/scratch/screen.jpg
   ```
-  For multi-monitor setups, pass `--display <n>` (e.g., `--display 2`, mapped to `screencapture -D <n>`).
+  Pass `--png` for lossless PNG, `--quality <1-100>` (default `80`) for JPEG, `--display <n>` for secondary monitors, or `--raw` for native 2x Retina pixels.
 - By default, primary full-screen captures automatically downsample Retina 2x captures to logical 1x (`scaleX == 1.0`, ~75% fewer pixels and direct 1:1 `peekaboo click` coordinates) using cached display geometry. Pass `--raw` if full native Retina pixels are explicitly needed.
 - Inspect the returned JSON (`pixelWidth`, `pixelHeight`, `logicalWidth`, `logicalHeight`, `scaleX`, `scaleY`, `resampled`) and view the PNG with `read_file`:
   - **1x / scaled 1:1 display (`scaleX == 1.0`)**: pixel coordinates in the image equal `peekaboo click` coordinates directly.
@@ -58,6 +68,7 @@ python3 ~/.gemini/config/plugins/mac-control/scripts/doctor.py --json
     click_y = round(image_y / scaleY)
     ```
 - Also avoid `peekaboo image` with `app_target` when overlapping panels exist unless you verified window bounds; full-screen `capture.sh` shows exact modal/sheet positions without ambiguity.
+- **Sandbox note**: Running `agy --sandbox` can restrict `/usr/sbin/screencapture` inside `capture.sh` and access to the HUD Unix socket (`hud.sock`); run desktop capture/control workflows outside `--sandbox` or allow desktop access.
 
 ---
 
@@ -108,20 +119,22 @@ When the `feishu-remote` plugin is also installed (`"remoteReady": true` in `doc
 
 1. A user on mobile Feishu sends a desktop request to the local Antigravity bridge.
 2. Antigravity carries out the task locally using CLI + `mac-control`.
-3. Send visual confirmation back to the user's phone via `feishu-remote-tools` MCP (`feishu_send_file` for PNG screenshots captured by `capture.sh`, or `feishu_send_card` for structured summaries).
+3. Send visual confirmation back to the user's phone via `feishu-remote` MCP (`tools` server: lazy-loaded `feishu_send_file` for PNG screenshots captured by `capture.sh`, or eager `feishu_send_card` for structured summaries). Always crop or mask personal identifiers (account names, emails, session IDs, local home paths) before sending screenshots externally.
 
 ---
 
 ## Step 7: Live Desktop HUD Visualization
 
 `mac-control` automatically renders a native, click-through macOS HUD overlay (`scripts/hud/MacControlHUD.swift`) whenever `mac-control_peekaboo`, `capture.sh`, or desktop `open -a` / `peekaboo` / `obsidian-cli` commands run:
-- **Visual elements**: Glowing screen border, top floating status pill, click/move ripples & crosshair, drag arrows, bottom hotkey keycaps / scroll toast, and screenshot flash.
+- **Visual elements**: Glowing screen border, top floating status pill, click/move ripples, drag arrows, bottom hotkey keycaps / scroll toast, and screenshot flash (no crosshair clutter).
 - **Zero interference & zero screenshot pollution**: Uses `ignoresMouseEvents = true`, `.accessory` policy (never steals focus), `sharingType = .none`, and `capture_prepare` auto-hiding right before `/usr/sbin/screencapture` or `see`/`image`.
 - **Strict privacy redaction**: `paste`, `type`, and `set_value` only display character counts (e.g. `📋 粘贴文本 · 18 字符`) — never plaintext contents.
 - **User controls**:
   ```bash
   python3 ~/.gemini/config/plugins/mac-control/scripts/hud.py demo     # Visual showcase
-  python3 ~/.gemini/config/plugins/mac-control/scripts/hud.py status   # Inspect HUD state
+  python3 ~/.gemini/config/plugins/mac-control/scripts/hud.py status   # Inspect HUD state & mode
+  python3 ~/.gemini/config/plugins/mac-control/scripts/hud.py quiet    # Pill-only quiet mode (no border/ripples)
+  python3 ~/.gemini/config/plugins/mac-control/scripts/hud.py full     # Full visual mode (border, ripples, toast)
   python3 ~/.gemini/config/plugins/mac-control/scripts/hud.py disable  # Turn off HUD (or MAC_CONTROL_HUD=0)
   python3 ~/.gemini/config/plugins/mac-control/scripts/hud.py enable   # Re-enable HUD
   ```

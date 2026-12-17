@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Environment and permissions doctor for the Antigravity mac-control plugin."""
 
-import argparse, concurrent.futures, ctypes, importlib.util, json, os, platform, shutil, subprocess, sys
+import argparse, concurrent.futures, ctypes, hashlib, importlib.util, json, os, platform, shutil, subprocess, sys
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -36,29 +36,36 @@ def get_macos_version():
 def get_display_info():
     if sys.platform != "darwin":
         return None
-    cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-    cg.CGMainDisplayID.restype, cg.CGDisplayBounds.restype, cg.CGDisplayBounds.argtypes = ctypes.c_uint32, CGRect, [ctypes.c_uint32]
-    cg.CGDisplayCopyDisplayMode.restype, cg.CGDisplayCopyDisplayMode.argtypes = ctypes.c_void_p, [ctypes.c_uint32]
-    cg.CGDisplayModeGetPixelWidth.restype, cg.CGDisplayModeGetPixelWidth.argtypes = ctypes.c_size_t, [ctypes.c_void_p]
-    cg.CGDisplayModeGetPixelHeight.restype, cg.CGDisplayModeGetPixelHeight.argtypes = ctypes.c_size_t, [ctypes.c_void_p]
-    cg.CGDisplayModeRelease.argtypes = [ctypes.c_void_p]
-    did = cg.CGMainDisplayID()
-    bounds = cg.CGDisplayBounds(did)
-    lw, lh = int(round(bounds.size.width)), int(round(bounds.size.height))
-    pw = ph = None
-    if mode := cg.CGDisplayCopyDisplayMode(did):
-        try:
-            pw, ph = int(cg.CGDisplayModeGetPixelWidth(mode)), int(cg.CGDisplayModeGetPixelHeight(mode))
-        finally:
-            cg.CGDisplayModeRelease(mode)
-    return {"logicalWidth": lw, "logicalHeight": lh, "pixelWidth": pw, "pixelHeight": ph, "scale": round(pw / lw, 2) if (pw and lw) else None}
+    try:
+        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
+        cg.CGMainDisplayID.restype, cg.CGDisplayBounds.restype, cg.CGDisplayBounds.argtypes = ctypes.c_uint32, CGRect, [ctypes.c_uint32]
+        cg.CGDisplayCopyDisplayMode.restype, cg.CGDisplayCopyDisplayMode.argtypes = ctypes.c_void_p, [ctypes.c_uint32]
+        cg.CGDisplayModeGetPixelWidth.restype, cg.CGDisplayModeGetPixelWidth.argtypes = ctypes.c_size_t, [ctypes.c_void_p]
+        cg.CGDisplayModeGetPixelHeight.restype, cg.CGDisplayModeGetPixelHeight.argtypes = ctypes.c_size_t, [ctypes.c_void_p]
+        cg.CGDisplayModeRelease.argtypes = [ctypes.c_void_p]
+        did = cg.CGMainDisplayID()
+        bounds = cg.CGDisplayBounds(did)
+        lw, lh = int(round(bounds.size.width)), int(round(bounds.size.height))
+        pw = ph = None
+        if mode := cg.CGDisplayCopyDisplayMode(did):
+            try:
+                pw, ph = int(cg.CGDisplayModeGetPixelWidth(mode)), int(cg.CGDisplayModeGetPixelHeight(mode))
+            finally:
+                cg.CGDisplayModeRelease(mode)
+        return {"logicalWidth": lw, "logicalHeight": lh, "pixelWidth": pw, "pixelHeight": ph, "scale": round(pw / lw, 2) if (pw and lw) else None}
+    except Exception:
+        return None
 
 
 def check_peekaboo_permissions(peekaboo_bin):
     try:
         proc = subprocess.run([peekaboo_bin, "permissions", "status", "--json"], capture_output=True, text=True, timeout=10)
+        if proc.returncode != 0 and not (proc.stdout or "").strip():
+            return {}, (proc.stderr or f"peekaboo permissions exited {proc.returncode}").strip()
         payload = json.loads(proc.stdout)
         perms = {i["name"]: {"granted": bool(i.get("isGranted")), "required": bool(i.get("isRequired")), "instructions": i.get("grantInstructions", "")} for i in payload.get("data", {}).get("permissions", []) if i.get("name")}
+        if proc.returncode != 0 and not perms:
+            return {}, (proc.stderr or f"peekaboo permissions exited {proc.returncode}").strip()
         return perms, None
     except Exception as exc:
         return {}, str(exc)
@@ -85,6 +92,7 @@ def check_python_accessibility():
 
 
 check_capture_script = lambda: bool(os.path.isfile(os.path.join(_SCRIPT_DIR, "capture.sh")) and os.access(os.path.join(_SCRIPT_DIR, "capture.sh"), os.X_OK) and os.path.isfile("/usr/sbin/screencapture") and os.access("/usr/sbin/screencapture", os.X_OK))
+check_mcp_wrappers = lambda: all(os.path.isfile(os.path.join(_SCRIPT_DIR, f)) and os.access(os.path.join(_SCRIPT_DIR, f), os.X_OK) for f in ("run-peekaboo-mcp.sh", "peekaboo-mcp-proxy.py"))
 
 
 def check_hud_status():
@@ -96,6 +104,26 @@ def check_hud_status():
         return mod.get_status() if mod else {"ok": False, "error": "failed to load scripts/hud.py"}
     except Exception as exc:
         return {"ok": False, "error": str(exc)}
+
+
+def check_native_engine():
+    """Inspect v2.0 native Swift high-speed & background MCP engine readiness."""
+    src = os.path.join(_SCRIPT_DIR, "native", "MacControlEngine.swift")
+    launcher = os.path.join(_SCRIPT_DIR, "run-native-mcp.sh")
+    src_ok = os.path.isfile(src)
+    launcher_ok = os.path.isfile(launcher) and os.access(launcher, os.X_OK)
+    swiftc = shutil.which("swiftc") if sys.platform == "darwin" else None
+    bin_path = None
+    if src_ok and sys.platform == "darwin":
+        try:
+            with open(src, "rb") as f:
+                digest = hashlib.sha256(f.read()).hexdigest()[:12]
+            cache_dir = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "antigravity-mac-control")
+            bin_path = os.path.join(cache_dir, f"mac-control-engine-{digest}")
+        except OSError:
+            bin_path = None
+    built = bool(bin_path and os.path.isfile(bin_path) and os.access(bin_path, os.X_OK))
+    return {"sourcePresent": src_ok, "launcherOk": launcher_ok, "binaryBuilt": built, "binaryPath": bin_path, "swiftc": bool(swiftc)}
 
 
 def open_privacy_panes(missing_names):
@@ -145,7 +173,11 @@ def main():
 
     python_ax_trusted = check_python_accessibility()
     capture_script_ok = check_capture_script() if is_macos else False
+    mcp_wrappers_ok = check_mcp_wrappers() if is_macos else False
+    hud_status = check_hud_status() if not is_macos else hud_status
+    native_engine = check_native_engine()
     feishu_remote_installed = os.path.isfile(os.path.expanduser("~/.gemini/config/plugins/feishu-remote/plugin.json"))
+    feishu_remote_configured = os.path.isfile(os.path.expanduser("~/.config/antigravity-feishu/config.json"))
     global_mcp_path = os.path.expanduser("~/.gemini/config/mcp_config.json")
     duplicate_global_peekaboo = False
     if os.path.isfile(global_mcp_path):
@@ -163,17 +195,20 @@ def main():
         if missing: next_steps.append(f"Grant macOS privacy permissions ({', '.join(missing)}) in System Settings > Privacy & Security, or run doctor.py --open-settings.")
         if python_ax_trusted is False: next_steps.append("Python process lacks Accessibility trust (AXIsProcessTrusted=false); reset-modifiers.py / stop-modifier-guard.py may not be able to release stuck modifier keys until granted.")
         if not capture_script_ok: next_steps.append("Make scripts/capture.sh executable: chmod +x ./scripts/capture.sh")
+        if not mcp_wrappers_ok: next_steps.append("Make MCP wrapper scripts executable: chmod +x ./scripts/run-peekaboo-mcp.sh ./scripts/peekaboo-mcp-proxy.py")
         if not modifiers_ok: next_steps.append("Release stuck modifier keys with: python3 ./scripts/reset-modifiers.py")
+        if hud_status.get("staleSocket"): next_steps.append("Stale HUD socket detected (daemon dead); run: python3 ./scripts/hud.py stop")
         if duplicate_global_peekaboo: next_steps.append("Note: 'mcpServers.peekaboo' is also defined in ~/.gemini/config/mcp_config.json; calling the global server bypasses the mac-control HUD overlay. Prefer 'mac-control_peekaboo' or remove the duplicate global entry.")
         if hud_status.get("enabled") and not hud_status.get("swiftc") and not hud_status.get("binaryBuilt"): next_steps.append("HUD visualization is enabled but swiftc is unavailable; install Xcode Command Line Tools (xcode-select --install) or disable HUD with hud.py disable.")
 
-    overall_ok = bool(is_macos and peekaboo_bin and screen_ok and ax_ok)
+    overall_ok = bool(is_macos and peekaboo_bin and screen_ok and ax_ok and capture_script_ok and mcp_wrappers_ok)
     report = {
         "ok": overall_ok, "platform": sys.platform, "macosVersion": macos_ver, "pythonVersion": platform.python_version(),
         "peekaboo": {"installed": bool(peekaboo_bin), "path": peekaboo_bin, "version": peekaboo_version, "permissions": permissions, "permissionError": perm_error},
         "display": get_display_info(), "modifiersOk": modifiers_ok, "modifierState": modifier_state,
-        "pythonAccessibilityTrusted": python_ax_trusted, "captureScriptOk": capture_script_ok, "hud": hud_status,
-        "feishuRemoteInstalled": feishu_remote_installed, "remoteReady": bool(overall_ok and feishu_remote_installed),
+        "pythonAccessibilityTrusted": python_ax_trusted, "captureScriptOk": capture_script_ok, "mcpWrappersOk": mcp_wrappers_ok, "hud": hud_status,
+        "nativeEngine": native_engine,
+        "feishuRemoteInstalled": feishu_remote_installed, "feishuRemoteConfigured": feishu_remote_configured, "remoteReady": bool(overall_ok and feishu_remote_installed and feishu_remote_configured),
         "duplicateGlobalPeekabooMcp": duplicate_global_peekaboo, "nextSteps": next_steps,
     }
     if args.json:
@@ -186,7 +221,8 @@ def main():
         if d := report["display"]:
             print(f"  Display: logical {d['logicalWidth']}x{d['logicalHeight']}, pixel {d['pixelWidth']}x{d['pixelHeight']} (scale {d['scale']}x)")
         print(f"  Python AX trusted: {python_ax_trusted} | capture.sh ready: {capture_script_ok}")
-        print(f"  HUD: enabled={hud_status.get('enabled')} | built={hud_status.get('binaryBuilt')} | running={hud_status.get('running')}")
+        print(f"  HUD: enabled={hud_status.get('enabled')} | mode={hud_status.get('mode', 'full')} | built={hud_status.get('binaryBuilt')} | running={hud_status.get('running')}")
+        print(f"  Native Engine: launcher={native_engine.get('launcherOk')} | built={native_engine.get('binaryBuilt')}")
         print(f"  Modifiers clean: {modifiers_ok} | feishu-remote paired: {feishu_remote_installed}")
         if next_steps:
             print("  Notes / Next steps:")

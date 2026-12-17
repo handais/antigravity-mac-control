@@ -8,6 +8,7 @@ struct HudEvent: Decodable {
     let action, title, detail, toast, status: String?
     let keycaps: [String]?
     let x, y, x2, y2: Double?
+    let quiet: Bool?
 }
 
 private extension NSColor {
@@ -150,6 +151,7 @@ final class StatusPillPanel: GlassOverlayPanel {
     private let iconBadge = NSView(), iconView = NSImageView(), pulseDot = CALayer()
     private let titleLabel = NSTextField(labelWithString: ""), sepLabel = NSTextField(labelWithString: "·"), detailLabel = NSTextField(labelWithString: "")
     private let pillHeight: CGFloat = 38
+    private var animationGeneration: UInt64 = 0
 
     init(level: NSWindow.Level, allowCapture: Bool) {
         super.init(initialSize: NSSize(width: 220, height: 38), cornerRadius: 19, level: level, allowCapture: allowCapture)
@@ -197,6 +199,7 @@ final class StatusPillPanel: GlassOverlayPanel {
     }
 
     func show(title: String, detail: String?, action: String?, event: String, status: String, visibleFrame: NSRect) {
+        animationGeneration &+= 1
         let targetFrame = configureLayoutOnly(title: title, detail: detail, action: action, event: event, status: status, visibleFrame: visibleFrame)
         pulseDot.removeAnimation(forKey: "dotPulse")
         if status == "active" && !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion {
@@ -212,10 +215,12 @@ final class StatusPillPanel: GlassOverlayPanel {
 
     func fadeOut() {
         guard isShown else { return }
+        animationGeneration &+= 1
+        let gen = animationGeneration
         pulseDot.removeAnimation(forKey: "dotPulse")
         let exitFrame = NSRect(x: panel.frame.origin.x, y: panel.frame.origin.y + 4, width: panel.frame.width, height: panel.frame.height)
         animatePanel(to: exitFrame, alpha: 0.0, duration: 0.28, timing: .easeIn) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.animationGeneration == gen else { return }
             if self.panel.alphaValue < 0.05 { self.panel.orderOut(nil); self.isShown = false }
         }
     }
@@ -224,6 +229,7 @@ final class StatusPillPanel: GlassOverlayPanel {
 final class BottomToastPanel: GlassOverlayPanel {
     private let keycapsStack = NSStackView(), iconBadge = NSView(), iconView = NSImageView(), toastLabel = NSTextField(labelWithString: "")
     private var hideWork: DispatchWorkItem?
+    private var animationGeneration: UInt64 = 0
 
     init(level: NSWindow.Level, allowCapture: Bool) {
         super.init(initialSize: NSSize(width: 180, height: 42), cornerRadius: 15, level: level, allowCapture: allowCapture)
@@ -275,6 +281,7 @@ final class BottomToastPanel: GlassOverlayPanel {
     }
 
     func show(keycaps: [String]?, text: String?, action: String?, visibleFrame: NSRect) {
+        animationGeneration &+= 1
         hideWork?.cancel()
         guard let targetFrame = configureLayoutOnly(keycaps: keycaps, text: text, action: action, visibleFrame: visibleFrame) else { return }
         let wasShown = isShown; isShown = true
@@ -290,10 +297,12 @@ final class BottomToastPanel: GlassOverlayPanel {
 
     func fadeOut() {
         guard isShown else { return }
+        animationGeneration &+= 1
+        let gen = animationGeneration
         hideWork?.cancel(); hideWork = nil
         let exitFrame = NSRect(x: panel.frame.origin.x, y: panel.frame.origin.y - 4, width: panel.frame.width, height: panel.frame.height)
         animatePanel(to: exitFrame, alpha: 0.0, duration: 0.24, timing: .easeIn) { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.animationGeneration == gen else { return }
             if self.panel.alphaValue < 0.05 { self.panel.orderOut(nil); self.isShown = false }
         }
     }
@@ -470,7 +479,9 @@ final class HudController: NSObject {
         rebuildPanels()
         NotificationCenter.default.addObserver(self, selector: #selector(screensChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
         setupSocket()
-        try? FileManager.default.createDirectory(atPath: (pidPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let pidDir = (pidPath as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: pidDir, withIntermediateDirectories: true)
+        chmod(pidDir, 0o700)
         try? "\(getpid())\n".write(toFile: pidPath, atomically: true, encoding: .utf8); chmod(pidPath, 0o600)
         resetIdleExitTimer()
     }
@@ -478,6 +489,11 @@ final class HudController: NSObject {
     @objc private func screensChanged() { rebuildPanels() }
 
     private func rebuildPanels() {
+        autoHideTimer?.cancel(); autoHideTimer = nil
+        captureRestoreTimer?.cancel(); captureRestoreTimer = nil
+        sessionEndHideTimer?.cancel(); sessionEndHideTimer = nil
+        fxOrderOutTimer?.cancel(); fxOrderOutTimer = nil
+        isHiddenForCapture = false
         for item in fxScreens { item.panel.orderOut(nil); item.panel.close() }; fxScreens.removeAll()
         statusPill?.panel.orderOut(nil); statusPill?.panel.close(); bottomToast?.panel.orderOut(nil); bottomToast?.panel.close()
         let windowLevel = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.statusWindow)) + 1)
@@ -504,14 +520,18 @@ final class HudController: NSObject {
     }
 
     private func setupSocket() {
-        try? FileManager.default.createDirectory(atPath: (socketPath as NSString).deletingLastPathComponent, withIntermediateDirectories: true)
+        let sockDir = (socketPath as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: sockDir, withIntermediateDirectories: true)
+        chmod(sockDir, 0o700)
         unlink(socketPath); sockFD = socket(AF_UNIX, SOCK_DGRAM, 0)
         guard sockFD >= 0 else { fputs("[mac-control-hud] Failed to create UNIX datagram socket\n", stderr); NSApp.terminate(nil); return }
         _ = fcntl(sockFD, F_SETFL, fcntl(sockFD, F_GETFL, 0) | O_NONBLOCK)
         var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX); let bytes = socketPath.utf8CString
         guard bytes.count <= MemoryLayout.size(ofValue: addr.sun_path) else { fputs("[mac-control-hud] Socket path too long\n", stderr); NSApp.terminate(nil); return }
         withUnsafeMutableBytes(of: &addr.sun_path) { rawPtr in bytes.withUnsafeBytes { rawPtr.copyMemory(from: $0) } }
+        let oldMask = umask(0o077)
         let bindRes = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(sockFD, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
+        umask(oldMask)
         guard bindRes == 0 else { fputs("[mac-control-hud] Failed to bind socket at \(socketPath)\n", stderr); NSApp.terminate(nil); return }
         chmod(socketPath, 0o600)
         let src = DispatchSource.makeReadSource(fileDescriptor: sockFD, queue: .main)
@@ -525,7 +545,14 @@ final class HudController: NSObject {
         src.resume(); self.readSource = src
     }
 
-    func cleanup() { readSource?.cancel(); readSource = nil; if sockFD >= 0 { close(sockFD); sockFD = -1 }; unlink(socketPath); unlink(pidPath) }
+    func cleanup() {
+        readSource?.cancel(); readSource = nil
+        if sockFD >= 0 { close(sockFD); sockFD = -1 }
+        let ownerPid = (try? String(contentsOfFile: pidPath, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if ownerPid == nil || ownerPid == String(getpid()) {
+            unlink(socketPath); unlink(pidPath)
+        }
+    }
     private func primaryVisibleFrame() -> NSRect { fxScreens.first?.screen.visibleFrame ?? NSScreen.main?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900) }
 
     private func handleEvent(_ ev: HudEvent) {
@@ -537,26 +564,41 @@ final class HudController: NSObject {
             for item in fxScreens { item.panel.alphaValue = 0.0; item.panel.orderOut(nil) }; CATransaction.flush()
             let r = DispatchWorkItem { [weak self] in self?.restoreAfterCapture() }; captureRestoreTimer = r; DispatchQueue.main.asyncAfter(deadline: .now() + 3.0, execute: r); return
         case "capture_flash":
-            restoreAfterCapture(); ensureFxOrderedFront(); sessionEndHideTimer?.cancel(); scheduleAutoHide(10.0)
-            for item in fxScreens { item.view.playCaptureFlash() }
+            restoreAfterCapture(); sessionEndHideTimer?.cancel(); scheduleAutoHide(10.0)
+            if ev.quiet != true {
+                ensureFxOrderedFront()
+                for item in fxScreens { item.view.playCaptureFlash() }
+            }
             statusPill?.show(title: ev.title ?? "已截屏", detail: ev.detail, action: nil, event: "capture_flash", status: ev.status ?? "active", visibleFrame: primaryVisibleFrame()); return
         case "session_end":
-            restoreAfterCapture(); ensureFxOrderedFront(); autoHideTimer?.cancel(); sessionEndHideTimer?.cancel()
-            for item in fxScreens { item.view.setActiveRim(status: "done", pulse: false) }
+            restoreAfterCapture(); autoHideTimer?.cancel(); sessionEndHideTimer?.cancel()
+            if ev.quiet != true {
+                ensureFxOrderedFront()
+                for item in fxScreens { item.view.setActiveRim(status: "done", pulse: false) }
+            }
             statusPill?.show(title: ev.title ?? "操控完成", detail: ev.detail, action: nil, event: "session_end", status: "done", visibleFrame: primaryVisibleFrame())
             let w = DispatchWorkItem { [weak self] in self?.fadeOutAllChrome() }; sessionEndHideTimer = w; DispatchQueue.main.asyncAfter(deadline: .now() + 1.4, execute: w); return
         default: break
         }
-        restoreAfterCapture(); ensureFxOrderedFront(); sessionEndHideTimer?.cancel(); scheduleAutoHide(10.0)
+        restoreAfterCapture(); sessionEndHideTimer?.cancel(); scheduleAutoHide(10.0)
         let status = ev.status ?? "active"
-        for item in fxScreens { item.view.setActiveRim(status: status, pulse: true) }
         statusPill?.show(title: ev.title ?? "Antigravity 操控中", detail: ev.detail, action: ev.action, event: ev.event, status: status, visibleFrame: primaryVisibleFrame())
+        if ev.quiet == true { return }
+        ensureFxOrderedFront()
+        for item in fxScreens { item.view.setActiveRim(status: status, pulse: true) }
         if !(ev.keycaps ?? []).isEmpty || !(ev.toast ?? "").isEmpty { bottomToast?.show(keycaps: ev.keycaps, text: ev.toast, action: ev.action, visibleFrame: primaryVisibleFrame()) }
         let action = ev.action ?? ""
         if let x = ev.x, let y = ev.y {
             if (action == "drag" || action == "swipe"), let x2 = ev.x2, let y2 = ev.y2,
-               let s = mapQuartzToOverlay(cgX: x, cgY: y), let e = mapQuartzToOverlay(cgX: x2, cgY: y2, preferredScreen: s.screen) {
-                s.view.showDragEffect(from: s.point, to: e.point)
+               let s = mapQuartzToOverlay(cgX: x, cgY: y), let e = mapQuartzToOverlay(cgX: x2, cgY: y2) {
+                if s.screen == e.screen {
+                    s.view.showDragEffect(from: s.point, to: e.point)
+                } else {
+                    if let endInStart = mapQuartzToOverlay(cgX: x2, cgY: y2, preferredScreen: s.screen) {
+                        s.view.showDragEffect(from: s.point, to: endInStart.point)
+                    }
+                    e.view.showPointEffect(at: e.point, action: "click")
+                }
             } else if let m = mapQuartzToOverlay(cgX: x, cgY: y) { m.view.showPointEffect(at: m.point, action: action) }
         }
     }

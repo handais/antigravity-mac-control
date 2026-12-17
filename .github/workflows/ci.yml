@@ -18,15 +18,18 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
       - name: Check shell script syntax
-        run: sh -n scripts/capture.sh scripts/run-peekaboo-mcp.sh scripts/package.sh
+        run: sh -n scripts/capture.sh scripts/run-peekaboo-mcp.sh scripts/run-native-mcp.sh scripts/hud-command-hook.sh scripts/package.sh
+
+      - name: Validate plugin JSON manifests
+        run: python3 -c 'import json; [json.load(open(f, encoding="utf-8")) for f in ("plugin.json", "hooks.json", "mcp_config.json")]'
 
       - name: Compile-check Python scripts and tests
         env:
           PYTHONDONTWRITEBYTECODE: '1'
         run: python3 -m py_compile scripts/*.py tests/*.py
 
-      - name: Parse-check Swift HUD overlay
-        run: swiftc -parse scripts/hud/MacControlHUD.swift
+      - name: Parse-check Swift HUD & native engine
+        run: swiftc -parse scripts/hud/MacControlHUD.swift && swiftc -parse scripts/native/MacControlEngine.swift
 
       - name: Run mac-control unit tests
         env:

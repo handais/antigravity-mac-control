@@ -15,7 +15,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 ./scripts/hud-command-hook.py",
+            "command": "/bin/sh ./scripts/hud-command-hook.sh",
             "timeout": 3
           }
         ]

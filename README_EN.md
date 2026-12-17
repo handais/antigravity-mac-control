@@ -93,13 +93,15 @@ agy plugin validate ~/.gemini/config/plugins/mac-control --strict --json
 
 ## Bundled Plugin Components
 
-- **MCP Server (`mcp_config.json` -> `peekaboo`)**: Launched via `scripts/run-peekaboo-mcp.sh` and `scripts/peekaboo-mcp-proxy.py` (supports both `/opt/homebrew/bin` and `/usr/local/bin`), proxying `peekaboo mcp serve` while driving real-time HUD visual feedback.
-- **Live Swift HUD (`scripts/hud/MacControlHUD.swift` + `scripts/hud.py`)**: Click-through (`ignoresMouseEvents = true`), non-focus-stealing (`.accessory`), screenshot-safe (`sharingType = .none` + pre-capture hide) overlay showing action ripples, crosshairs, drag vectors, keycaps, and redacted paste pills.
+- **MCP Servers (`mcp_config.json` -> `native` & `peekaboo`)**:
+  - **`native` (`scripts/run-native-mcp.sh` + `scripts/native/MacControlEngine.swift`)**: High-speed, non-disruptive Swift MCP engine exposing `windows` (<10ms `CGWindowList`), `capture` (in-memory `ScreenCaptureKit` JPEG/PNG inline response in 1 turn, even for occluded background windows), `ax_tree` / `ax_action` (zero-focus `AXUIElement` interaction), `bg_input` (`CGEvent.postToPid` + chunked Unicode typing), and `batch` (multi-step execution + after-capture in 1 round-trip).
+  - **`peekaboo` (`scripts/run-peekaboo-mcp.sh` + `scripts/peekaboo-mcp-proxy.py`)**: Transparent `peekaboo mcp serve` proxy with polite user-yield (`CGEventSourceSecondsSinceLastEventType`), cached modifier cleanup, and live HUD feedback.
+- **Live Swift HUD (`scripts/hud/MacControlHUD.swift` + `scripts/hud.py`)**: Click-through (`ignoresMouseEvents = true`), non-focus-stealing (`.accessory`), screenshot-safe (`sharingType = .none`) overlay supporting both `full` mode and pill-only `quiet` mode (`hud.py quiet`).
 - **Skill (`skills/mac-control/SKILL.md` + `references/app-cli-cheatsheet.md`)**: Enforces CLI-first execution (e.g., official `/Applications/Obsidian.app/Contents/MacOS/obsidian-cli`, `open -a` to un-minimize Dock Electron windows), Retina `scaleX` coordinate conversion, and CJK IME-safe `click + paste`.
 - **Rules (`rules/AGENTS.md`)**: Guardrails against bypassing security gates, exposing secrets, or leaving modifier keys stuck.
 - **Lifecycle Hooks (`hooks.json`)**:
-  - `mac-control-hud-observer` (`PreToolUse` on `run_command`): updates the HUD status pill for desktop CLI invocations without emitting stdout.
-  - `mac-control-modifier-guard` (`Stop`): verifies and clears stuck modifiers and fades out the HUD at turn end.
+  - `mac-control-hud-observer` (`PreToolUse` on `run_command` via `scripts/hud-command-hook.sh`): shell pre-filter short-circuits non-desktop commands in ~1-2ms with zero Python startup and zero stdout.
+  - `mac-control-modifier-guard` (`Stop`): fast-paths when no GUI activity marker exists, otherwise clears stuck modifiers and fades out the HUD.
 
 ---
 
@@ -139,7 +141,7 @@ Builds a clean `dist/mac-control-<version>.zip` excluding `.git`, `.github`, `te
 
 ### Why do macOS Computer Use agents often misclick on Retina displays?
 
-On Retina Macs, `screencapture` produces images in physical pixels (e.g., `2880×1800`) whereas Accessibility click events expect logical points (e.g., `1440×900`). `scripts/capture.sh` computes `pixelWidth`, `logicalWidth`, and `scaleX` on every screenshot so coordinates scale accurately.
+On Retina Macs, `screencapture` natively produces images in physical pixels (e.g., `2880×1800`) whereas Accessibility click events expect logical points (e.g., `1440×900`). By default, `scripts/capture.sh` downsamples primary full-screen captures to logical 1x (`scaleX == 1.0`, ~75% fewer pixels for direct 1:1 `peekaboo click` coordinates); pass `--raw` when full native Retina pixels are needed, or `--display <n>` for secondary-display `originX`/`originY` and `scaleX`/`scaleY` hints.
 
 ### Why does typing fail when a Chinese / Japanese / Korean (CJK) IME is active?
 

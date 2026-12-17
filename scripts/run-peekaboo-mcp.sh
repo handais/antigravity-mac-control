@@ -14,6 +14,6 @@ fi
 
 PROXY_SCRIPT="$(cd "$(dirname "$0")" && pwd)/peekaboo-mcp-proxy.py"
 if [ "${MAC_CONTROL_DISABLE_PROXY:-0}" != "1" ] && [ -f "$PROXY_SCRIPT" ] && command -v python3 >/dev/null 2>&1; then
-  exec python3 "$PROXY_SCRIPT" "$PEEKABOO_BIN"
+  exec python3 "$PROXY_SCRIPT" "$PEEKABOO_BIN" "$@"
 fi
-exec "$PEEKABOO_BIN" mcp serve
+exec "$PEEKABOO_BIN" mcp serve "$@"

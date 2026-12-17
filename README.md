@@ -37,8 +37,8 @@
       能用原生 CLI（如 Obsidian 官方 CLI、<code>open -a</code>、<code>defaults</code>）或内置 <code>/browser</code> 完成的状态变更与日志读取，绝不盲点界面；把 Peekaboo GUI 与截图留给无 CLI 操作和像素级验收。
     </td>
     <td width="50%" valign="top">
-      <h3>📐 Retina 2x 截屏与坐标自动换算</h3>
-      封装 <code>capture.sh</code>（直调 <code>/usr/sbin/screencapture -x</code>），自动返回 <code>pixelWidth</code>、<code>logicalWidth</code> 与 <code>scaleX</code>，避免 <code>peekaboo see</code> 超时与 2x 屏点击偏移。
+      <h3>📐 Retina 自适应截屏与坐标自动换算</h3>
+      封装 <code>capture.sh</code>（直调 <code>/usr/sbin/screencapture -x</code>），主屏默认自动降采样至逻辑 1x（<code>scaleX == 1.0</code> 1:1 对齐点击坐标，可用 <code>--raw</code> 保留原生 2x 像素），支持 <code>--window-app</code> 与多屏 <code>--display</code> 坐标偏移提示，避免 <code>peekaboo see</code> 超时与点击偏移。
     </td>
   </tr>
   <tr>
@@ -48,7 +48,7 @@
     </td>
     <td width="50%" valign="top">
       <h3>✨ 原生 Swift 无焦点透明 HUD</h3>
-      内置 <code>MacControlHUD.swift</code>：发光屏幕边框、顶部状态胶囊、点击波纹准星、拖拽箭头、按键气泡与截屏闪光；鼠标穿透、不抢焦点、截屏前瞬时隐身，且粘贴内容严格脱敏只显示字符数。
+      内置 <code>MacControlHUD.swift</code>：发光屏幕边框、顶部状态胶囊、点击/移动波纹、拖拽箭头、按键气泡与截屏闪光；鼠标穿透、不抢焦点、截屏前瞬时隐身，且粘贴内容严格脱敏只显示字符数。
     </td>
   </tr>
   <tr>
@@ -141,12 +141,12 @@ https://github.com/handais/antigravity-mac-control
 | 组件 | 路径 | 作用 |
 |---|---|---|
 | **插件清单** | [`plugin.json`](./plugin.json) | 声明插件元数据（含官方 `$schema`、`license`、`keywords`、`logo` 与 3 条引导提示词） |
-| **MCP 服务** | [`mcp_config.json`](./mcp_config.json) + `scripts/run-peekaboo-mcp.sh` + `scripts/peekaboo-mcp-proxy.py` | 自动兼容 Apple Silicon（`/opt/homebrew/bin`）与 Intel（`/usr/local/bin`），透明代理 `peekaboo mcp serve` 并实时驱动桌面 HUD |
-| **桌面可视化 HUD** | `scripts/hud/MacControlHUD.swift` + `scripts/hud.py` | 原生无焦点透明覆盖层：微光边框、状态胶囊、点击波纹/准星、拖拽箭头、按键/脱敏粘贴气泡与截屏闪光；自动编译缓存到 `~/.cache/antigravity-mac-control/` |
+| **MCP 服务（双引擎）** | [`mcp_config.json`](./mcp_config.json) + `scripts/run-native-mcp.sh` + `scripts/native/MacControlEngine.swift` + `scripts/run-peekaboo-mcp.sh` + `scripts/peekaboo-mcp-proxy.py` | **`native` 原生 Swift 引擎**：<10ms 窗口枚举、`ScreenCaptureKit` 后台抓帧直返（1 轮闭环）、`AXUIElement` 无焦点树操作、`postToPid` 后台输入、`batch` 复合动作；**`peekaboo` 代理引擎**：自动支持人机礼让等待与实时驱动 HUD |
+| **桌面可视化 HUD** | `scripts/hud/MacControlHUD.swift` + `scripts/hud.py` | 原生无焦点透明覆盖层：支持 `full`（边框/波纹/气泡）与 `quiet`（仅顶部轻量胶囊，零视觉打扰）双模式；自动后台编译缓存到 `~/.cache/antigravity-mac-control/` |
 | **自动化 Skill** | [`skills/mac-control/SKILL.md`](./skills/mac-control/SKILL.md) + [`references/app-cli-cheatsheet.md`](./skills/mac-control/references/app-cli-cheatsheet.md) | **CLI 优先 + GUI 兜底**、Retina 坐标换算、中文输入法防乱码（`click + paste`）、`open -a` 唤醒最小化窗口与安全规范 |
 | **安全规则** | [`rules/AGENTS.md`](./rules/AGENTS.md) | 禁止绕过 TCC/登录/2FA/验证码、禁止暴露密钥、操作后保持修饰键干净 |
-| **生命周期 Hooks** | [`hooks.json`](./hooks.json) + `scripts/hud-command-hook.py` + `scripts/stop-modifier-guard.py` | `PreToolUse` 仅在执行桌面指令时更新 HUD 状态；`Stop` 自动检查并复位卡住的修饰键，同时通知 HUD 收尾淡出 |
-| **实用工具与测试** | `scripts/doctor.py` / `capture.sh` / `reset-modifiers.py` / `package.sh` / `tests/test_mac_control.py` | 环境体检、Retina 缩放计算、修饰键复位、干净打包 `.zip` 与自动化单元测试 |
+| **生命周期 Hooks** | [`hooks.json`](./hooks.json) + `scripts/hud-command-hook.sh` + `scripts/hud-command-hook.py` + `scripts/stop-modifier-guard.py` | `PreToolUse` 通过 Shell 快筛在 ~1-2ms 内过滤非桌面命令；`Stop` 先无依赖检查活动标记再复位卡住的修饰键并淡出 HUD |
+| **实用工具与测试** | `scripts/doctor.py` / `capture.sh` / `reset-modifiers.py` / `package.sh` / `tests/*.py` | 环境体检、Retina 1x/2x 自适应截屏、修饰键复位、干净打包 `.zip` 与全量单测（含 PBT 不变量与隐私守卫） |
 
 ---
 
@@ -156,14 +156,17 @@ https://github.com/handais/antigravity-mac-control
 # 1. 一键体检（macOS 版本、Peekaboo、两项隐私权限、屏幕缩放比、修饰键、feishu-remote 联动状态）
 python3 ~/.gemini/config/plugins/mac-control/scripts/doctor.py
 
-# 2. 测试 Retina 自适应截图（会输出 pixelWidth / logicalWidth 和 scaleX 换算提示）
-~/.gemini/config/plugins/mac-control/scripts/capture.sh /tmp/mac-control-test.png
+# 2. 测试 Retina 自适应截图（默认支持 --jpeg / .jpg 提速瘦身，或 .png 无损）
+~/.gemini/config/plugins/mac-control/scripts/capture.sh --jpeg /tmp/mac-control-test.jpg
 
 # 3. 检查 / 复位修饰键
 python3 ~/.gemini/config/plugins/mac-control/scripts/reset-modifiers.py --check
 
-# 4. 控制桌面可视化 HUD（支持 demo / status / disable / enable / stop，或设置 MAC_CONTROL_HUD=0）
-python3 ~/.gemini/config/plugins/mac-control/scripts/hud.py demo
+# 4. 控制桌面可视化 HUD（支持 demo / status / quiet / full / disable / enable / stop，或 MAC_CONTROL_HUD=0）
+python3 ~/.gemini/config/plugins/mac-control/scripts/hud.py status
+
+# 5. 编译并自检 v2.0 原生 Swift 引擎
+~/.gemini/config/plugins/mac-control/scripts/run-native-mcp.sh --build-only && ~/.gemini/config/plugins/mac-control/scripts/run-native-mcp.sh --self-test
 
 # 5. 运行本地单元测试
 python3 -m unittest discover -s ~/.gemini/config/plugins/mac-control/tests -v
@@ -199,7 +202,7 @@ python3 -m unittest discover -s ~/.gemini/config/plugins/mac-control/tests -v
 
 ### 为什么 macOS Computer Use / GUI Agent 经常点偏？`mac-control` 怎么解决 Retina 2x 坐标偏移？
 
-macOS 内建 Retina 显示器上，`screencapture` 导出的 PNG 是 **物理像素（如 2880×1800）**，而窗口辅助功能点击坐标是 **逻辑点（如 1440×900）**。`mac-control` 的 `capture.sh` 会在截屏后自动测量并输出 `pixelWidth`、`logicalWidth` 与 `scaleX`，引导 AI 按逻辑坐标换算后再点击，避免 2 倍缩放点偏。
+macOS 内建 Retina 显示器上，`screencapture` 导出的 PNG 原始为 **物理像素（如 2880×1800）**，而窗口辅助功能点击坐标是 **逻辑点（如 1440×900）**。`mac-control` 的 `capture.sh` 默认在主屏自动降采样为逻辑 1x（`scaleX == 1.0` 直接 1:1 映射点击坐标，节省约 75% 体积），若需原生像素可传 `--raw` 并按返回的 `scaleX`/`scaleY` 换算，多显示器则直接附带 `originX`/`originY` 偏移提示。
 
 ### 中文输入法开启时 AI 自动输入为什么容易乱码或吞字？
 

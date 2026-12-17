@@ -4,6 +4,39 @@ All notable changes to **Mac Desktop Control (`mac-control`)** are documented in
 
 ---
 
+## [2.0.0] - 2026-12-14
+
+### Added / 新增
+- **Native Swift High-Speed & Background MCP Engine (`scripts/native/MacControlEngine.swift`, `scripts/run-native-mcp.sh`, `mcp_config.json`)**:
+  - Added the `native` MCP server (`mac-control_native`) exposing 7 fast, non-disruptive tools: `windows` (<10ms `CGWindowList`), `capture` (in-memory `ScreenCaptureKit` JPEG/PNG returning base64 image + logical coordinates inline in 1 LLM turn, even for occluded background windows, with `/usr/sbin/screencapture` fallback), `ax_tree` (sparse `AXUIElement` tree with `AXSecureTextField` redaction), `ax_action` (zero-focus `AXPress`/`AXSetValue`/etc.), `bg_input` (`CGEvent.postToPid` clicks, scrolls, chunked IME-safe Unicode typing, and key chords without moving the physical cursor, plus optional `fallback_foreground` polite restore), `batch` (multi-step execution + `capture_after` in 1 round-trip), and `status`.
+  - Auto-compiled and hash-cached in `~/.cache/antigravity-mac-control/` with atomic build locking.
+- **Polite User-Yield & Quiet HUD Mode (`peekaboo-mcp-proxy.py`, `hud.py`, `MacControlHUD.swift`)**:
+  - Added `CGEventSourceSecondsSinceLastEventType` human-activity yield guard (`MAC_CONTROL_POLITE_YIELD`, default on) before foreground `peekaboo` mutating actions so active typing/mouse input is never rudely interrupted.
+  - Added `hud.py quiet` / `full` display mode (`MAC_CONTROL_HUD_MODE`) so quiet mode renders only the unobtrusive top status pill without full-screen borders, ripples, or capture flash.
+
+### Fixed & Improved / 修复与优化
+- **Hot-Path Latency (`capture.sh`, `hud-command-hook.sh`, `hooks.json`, `stop-modifier-guard.py`, `peekaboo-mcp-proxy.py`, `doctor.py`)**:
+  - Added `--jpeg` / `--png` / `--quality` and auto-`.jpg`/`.jpeg` support to `capture.sh` (using `/usr/sbin/screencapture -x -t jpg` + `sips` JPEG resampling for ~6.5x smaller payloads) and skipped blocking `capture_prepare` sleep by default (`sharingType = .none` already shields the HUD).
+  - Added `hud-command-hook.sh` shell pre-filter for `PreToolUse` (`run_command`) to short-circuit non-GUI commands in ~1-2ms without spawning Python; fast-pathed `stop-modifier-guard.py` before importing `hud.py`; cached `reset-modifiers.py` module in `peekaboo-mcp-proxy.py`; extended `doctor.py` with `nativeEngine` diagnostics.
+
+---
+
+## [1.2.0-unreleased-fixes]
+
+### Fixed & Improved / 修复与优化
+- **Retina Capture & Window Selection (`capture.sh`)**:
+  - Added default 1x primary-display downsampling (`--raw` to retain native 2x pixels) and fixed `--window-app` window selection to filter out Peekaboo 3.1.2's dummy `window_id: 0`, minimized/off-screen windows, and zero-area bounds while preferring `isMainWindow`.
+  - Keyed `display-size.cache` by `(display_id, pixel_w, pixel_h)` to eliminate stale 27% click drift on monitor switches, skipped display-1 cache lookups for `--window-app`, added `--display <n>` `originX`/`originY` geometry reporting, checked both `scaleX` and `scaleY` for 1:1 hints, and updated the window hint to reference `peekaboo list` (`application_windows`).
+- **Non-Blocking HUD & Proxy Lifecycle (`hud.py`, `peekaboo-mcp-proxy.py`, `hud-command-hook.py`, `MacControlHUD.swift`)**:
+  - Moved HUD compilation/launch (`block_on_start=False`) and event emission onto a bounded async worker queue so cold-start `swiftc -O` never breaches `PreToolUse` 3s timeouts or stalls MCP `tools/call` forwarding.
+  - Added `SIGTERM`/`SIGINT` cleanup, pipe-break child termination, thread-safe `_DGRAM_SOCK` locking, `FrameReader` delimiter precedence fix (`\n\n` vs `\r\n\r\n`), and `app_target` reading for `see`/`image`.
+  - Fixed HUD daemon restart socket unlink races, enforced `0700`/`0600` cache/socket permissions (`umask(0o077)` around `bind`), added `sun_path` 104-byte fallback, `animationGeneration` guards against cancelled `fadeOut` races, timer cleanup on `rebuildPanels`, and cross-monitor drag effects.
+- **Stop Hook Gating, Doctor & Eager MCP Tools (`stop-modifier-guard.py`, `reset-modifiers.py`, `doctor.py`, `mcp_config.json`)**:
+  - Gated `stop-modifier-guard.py` by actual GUI activity (`last-gui-activity`) and `continuationActive`/`fullyIdle` to stop waking the HUD or disturbing held keys on pure coding turns; combined HID + CombinedSession flags in `reset-modifiers.py`.
+  - Enabled `"eager": true` for `click`, `paste`, `hotkey`, `window`, `app`, `list`, and `scroll` in `mcp_config.json`; hardened `hud-command-hook.py` token matching; expanded `doctor.py` (`captureScriptOk`, `mcpWrappersOk`, stale socket, `feishu-remote` config readiness) and `tests/test_privacy_guard.py` / `tests/test_review_optimizations.py`.
+
+---
+
 ## [1.1.0] - 2026-11-29
 
 ### Added / 新增

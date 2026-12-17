@@ -2,7 +2,28 @@
   "mcpServers": {
     "peekaboo": {
       "command": "/bin/sh",
-      "args": ["${PLUGIN_ROOT}/scripts/run-peekaboo-mcp.sh"]
+      "args": ["${PLUGIN_ROOT}/scripts/run-peekaboo-mcp.sh"],
+      "tools": {
+        "click": { "eager": true },
+        "paste": { "eager": true },
+        "hotkey": { "eager": true },
+        "window": { "eager": true },
+        "app": { "eager": true },
+        "list": { "eager": true },
+        "scroll": { "eager": true }
+      }
+    },
+    "native": {
+      "command": "/bin/sh",
+      "args": ["${PLUGIN_ROOT}/scripts/run-native-mcp.sh"],
+      "tools": {
+        "windows": { "eager": true },
+        "capture": { "eager": true },
+        "ax_tree": { "eager": true },
+        "ax_action": { "eager": true },
+        "bg_input": { "eager": true },
+        "batch": { "eager": true }
+      }
     }
   }
 }
