@@ -201,10 +201,15 @@ def main():
     pending_lock, pending_calls = threading.Lock(), {}
     hud_queue = queue.Queue(maxsize=128)
     stop_worker = threading.Event()
+    sig_stop = False
 
     def _on_signal(_signum, _frame):
-        stop_worker.set()
-        terminate_process(proc, wait_sec=0.8)
+        nonlocal sig_stop
+        sig_stop = True
+        try:
+            os.kill(proc.pid, signal.SIGTERM)
+        except OSError:
+            pass
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
@@ -334,7 +339,15 @@ def main():
     t_out = threading.Thread(target=pump, args=(proc.stdout, sys.stdout.buffer, on_server_message, False, True), daemon=True)
     t_in.start()
     t_out.start()
-    rc = proc.wait()
+    while True:
+        try:
+            rc = proc.wait(timeout=0.2)
+            break
+        except subprocess.TimeoutExpired:
+            if sig_stop:
+                terminate_process(proc, wait_sec=0.8)
+                rc = proc.poll() if proc.poll() is not None else -15
+                break
     if rc != 0:
         _reset_stuck_modifiers_best_effort()
     t_out.join(timeout=1.0)
