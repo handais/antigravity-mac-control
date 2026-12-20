@@ -135,8 +135,8 @@ class TestV2NativeSwiftEngine(unittest.TestCase):
         self.assertEqual(st.returncode, 0, st.stderr)
         st_json = json.loads(st.stdout)
         self.assertTrue(st_json["ok"])
-        self.assertEqual(st_json["status"]["version"], "2.0.0")
-        self.assertEqual(st_json["toolCount"], 7)
+        self.assertEqual(st_json["status"]["version"], "2.2.0")
+        self.assertEqual(st_json["toolCount"], 8)
 
         # Exercise NDJSON + Content-Length MCP JSON-RPC calls over stdio
         reqs = [
@@ -155,10 +155,10 @@ class TestV2NativeSwiftEngine(unittest.TestCase):
         by_id = {m["id"]: m["result"] for m in lines if "id" in m}
         self.assertEqual(by_id[1]["serverInfo"]["name"], "mac-control-native")
         tool_names = {t["name"] for t in by_id[2]["tools"]}
-        self.assertEqual(tool_names, {"windows", "capture", "ax_tree", "ax_action", "bg_input", "batch", "status"})
+        self.assertEqual(tool_names, {"windows", "capture", "ax_tree", "ax_action", "bg_input", "batch", "annotate", "status"})
 
         st_payload = json.loads(by_id[3]["content"][0]["text"])
-        self.assertEqual(st_payload["version"], "2.0.0")
+        self.assertEqual(st_payload["version"], "2.2.0")
         win_payload = json.loads(by_id[4]["content"][0]["text"])
         self.assertTrue(win_payload["ok"])
 

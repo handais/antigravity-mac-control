@@ -24,11 +24,15 @@ Before moving the physical mouse or interrupting the user's active window, follo
    - **Apps with an official CLI**: Prefer the app's native CLI for actions, state reload, and error logs (see [references/app-cli-cheatsheet.md](./references/app-cli-cheatsheet.md)), e.g. Obsidian (`/Applications/Obsidian.app/Contents/MacOS/obsidian-cli` — never the outdated Homebrew `/opt/homebrew/bin/obsidian-cli`), `open -a "<App>" "<url-or-file>"`, `defaults read`.
 2. **Tier 2 — Native Background MCP Engine (`mac-control_native`) [Preferred GUI Path]**:
    - Use `mac-control_native` tools first — they execute in-process in Swift without stealing window focus, hijacking the cursor, or writing temp files:
-     - `windows`: `<10ms` `CGWindowList` lookup (`windowId`, `pid`, `bounds`, `frontmostApp`).
-     - `ax_tree` → `ax_action`: Inspect sparse `AXUIElement` trees and click/fill background controls directly (`press`, `set_value`, `confirm`, `show_menu`) with **zero cursor movement** and **zero clipboard touch**.
-     - `bg_input`: Route `click`/`double_click`/`right_click`/`scroll`/`type`/`key` directly to a background `pid` (`CGEvent.postToPid`, chunked Unicode typing bypasses CJK IME), or pass `fallback_foreground: true` for polite human-yield + focus/cursor restoration.
-     - `capture`: High-speed `ScreenCaptureKit` capture (even occluded background windows) returning inline base64 JPEG + logical coordinate metadata in **1 single tool turn** (no `read_file` round-trip needed!).
-     - `batch`: Chain multiple `ax_action` / `bg_input` / `sleep` steps + optional `capture_after` in **1 single LLM round-trip**.
+     - `windows`: `<15ms` `CGWindowList` lookup (`windowId`, `pid`, `bounds`, `frontmostApp`).
+     - `ax_tree` → `ax_action`: Batch-IPC (`AXUIElementCopyMultipleAttributeValues`) sparse tree inspection + zero-focus background controls (`press`, `set_value`, `confirm`, `show_menu`) protected by an **un-bypassable local physical Confirm Gate** (`ConfirmGatePanel` requiring a physical human click for destructive buttons).
+     - `bg_input`: Route `click`/`double_click`/`right_click`/`scroll`/`type`/`key` directly to a background `pid` (`CGEvent.postToPid`, chunked Unicode typing bypasses CJK IME), or pass `fallback_foreground: true` (in `drive` mode) for polite human-yield + focus/cursor restoration.
+     - `capture`: Warm on-demand `SCStream` + `VideoToolbox` ring-buffer capture (30 fps cap, 0% static CPU), supporting `som: true` (**Set-of-Mark** numbered `[e1]`/`[e2]` AX boxes drawn in memory + cached refs for `ax_action`), `region` crop, `max_width` resize, 64-bit perceptual `frameHash` + `changed` detection, and `skip_if_unchanged: true` to save vision tokens.
+     - `batch`: Chain `ax_action` / `bg_input` / `wait_for_change` / `annotate` / `sleep` + optional `capture_after` in **1 single LLM round-trip**, with **instant physical mouse takeover** (`pause_on_mouse_move`) halting remaining steps if the user moves the cursor.
+     - `annotate`: Draw a non-intrusive HUD highlight (`box` / `circle` / `pulse` + label) on screen without clicking.
+     - **4 Execution Safety Modes**: Switch anytime via `python3 ~/.gemini/config/plugins/mac-control/scripts/hud.py exec-mode <guide|dry_run|background|drive>` (or `MAC_CONTROL_MODE`).
+     - **Double-Esc emergency abort**: When the user double-taps `Esc` during active GUI control, all 8 modifier keys are immediately released and mutating `native` / `peekaboo` calls pause cleanly (`aborted: true`); reset via `status(clear_abort=true)` only with user confirmation.
+   - See [references/model-routing.md](./references/model-routing.md) for optimal Antigravity (`Orchestrator`, `Neon`, `Helium`, `flash` subagents, and Gemini Live API) routing combinations.
 3. **Tier 3 — `capture.sh --jpeg` (File-Based Capture)**:
    - Use `~/.gemini/config/plugins/mac-control/scripts/capture.sh --jpeg /path/to/out.jpg` whenever an on-disk image file is required (e.g. delivering screenshots via `feishu_send_file`).
 4. **Tier 4 — Foreground `mac-control_peekaboo` Fallback**:

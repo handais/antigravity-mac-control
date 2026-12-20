@@ -4,6 +4,42 @@ All notable changes to **Mac Desktop Control (`mac-control`)** are documented in
 
 ---
 
+## [2.2.0] - 2026-12-18
+
+### Added / 新增
+- **Set-of-Mark (`som: true`) Annotated Capture (`MacControlEngine.swift`)**:
+  - Added optional `som: true` / `som_max_nodes` to `native:capture`: overlays numbered AX bounding boxes (`[e1]`, `[e2]`, ...) onto the in-memory JPEG/PNG (never polluting the live desktop) and populates `ax_action` refs in a single turn.
+- **Un-bypassable Local Physical Confirm Gate (`MacControlHUD.swift`, `MacControlEngine.swift`)**:
+  - Upgraded destructive `ax_action` (`press` / `confirm`) protection from an LLM-supplied flag to a native floating macOS confirmation panel (`ConfirmGatePanel`) requiring a physical human click (**Allow / Deny**) to write a one-time decision token (fail-closed if HUD is unavailable; resistant to indirect prompt injection).
+- **4 Explicit Execution Safety Modes (`MacControlEngine.swift`, `hud.py`, `peekaboo-mcp-proxy.py`)**:
+  - Added `guide` (visual `annotate` instructions only), `dry_run` (preview highlight + planned action with zero OS input), `background` (allows silent `AX` / `postToPid`, blocks foreground cursor/focus control), and `drive` (full 4-tier control). Configurable via `python3 scripts/hud.py exec-mode <mode>` or `MAC_CONTROL_MODE`.
+- **Instant Physical Mouse Takeover & Double-Esc Modifier Release (`MacControlEngine.swift`, `MacControlHUD.swift`)**:
+  - Added `pause_on_mouse_move` in `batch` (automatically active whenever foreground steps exist): if the user moves the physical mouse `> 25 pt`, remaining steps halt immediately (`pausedByHuman: true`).
+  - Double-tapping `Esc` now also sends CoreGraphics `keyUp` events for all 8 modifier keycodes (`⌘` / `⇧` / `⌃` / `⌥`) so aborted shortcut sequences never leave keys stuck.
+- **Universal MCP Config Exporter (`run-native-mcp.sh --print-config`, `doctor.py --print-config`)**:
+  - One-command JSON config output ready to paste into Claude Code, Cursor, Codex, or Antigravity.
+
+---
+
+## [2.1.0] - 2026-12-17
+
+### Added / 新增
+- **On-Demand Warm `SCStream` + `VideoToolbox` Ring-Buffer (`MacControlEngine.swift`, `run-native-mcp.sh`)**:
+  - Added `WarmStreamManager` (`10 fps` on-demand `SCStream` with 12s auto-idle teardown), slashing repeat `native:capture` latency to sub-20ms without idle CPU drain.
+  - Added `region` logical cropping, `max_width` downscaling (preserving accurate `scaleX`/`scaleY`), 64-bit `dHash` (`frameHash` + `changed`), and `skip_if_unchanged` zero-token unchanged-frame skipping.
+- **Skydive-Grade Human-AI Safety & Collaboration (`MacControlEngine.swift`, `MacControlHUD.swift`, `peekaboo-mcp-proxy.py`, `mcp_config.json`)**:
+  - Added eager `annotate` tool (`box` / `circle` / `pulse` + callout pill) on the click-through Swift HUD for pointing out controls without clicking.
+  - Added global **Double-Tap `Esc` Emergency Kill Switch** in `MacControlHUD.swift` (`abort.flag` with 15s TTL), enforced across `native` (`ax_action`, `bg_input`, `batch`) and `peekaboo-mcp-proxy.py`, plus `status(clear_abort=true)` reset.
+  - Added destructive-button confirmation guard in `ax_action` (`永久删除` / `清空废纸篓` / `确认支付` / `delete permanently` / `empty trash`, etc.): auto-highlights target element and returns `needsConfirmation: true` unless `confirmed: true`.
+- **Smart `wait_for_change` Step & Multi-Model Routing Guide (`MacControlEngine.swift`, `skills/mac-control/references/model-routing.md`, `SKILL.md`)**:
+  - Added `wait_for_change` (`dHash` poll + settle detector) and `annotate` step support inside `batch`.
+  - Documented optimal multi-model routing combinations for Google Antigravity (`Orchestrator`, `Gemini 4 Neon`, `Hydrogen`, `flash` subagents, and `Gemini Live API`).
+
+### Improved / 优化
+- **Batch Mach IPC `ax_tree`**: Upgraded accessibility traversal from per-attribute IPC reads to single-call `AXUIElementCopyMultipleAttributeValues` plus structural container pruning, cutting `ax_tree` lookup latency while keeping `AXSecureTextField` strictly `[REDACTED]`.
+
+---
+
 ## [2.0.0] - 2026-12-14
 
 ### Added / 新增

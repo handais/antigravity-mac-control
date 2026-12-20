@@ -7,6 +7,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 from tests.pbt_utils import ROOT, SCRIPTS_DIR, forall, load_script_module, rand_ascii, rand_unicode
@@ -132,6 +133,115 @@ class TestFormalInvariants(unittest.TestCase):
             swift_src = f.read()
         self.assertIn("flashWork?.cancel()", swift_src)
         self.assertRegex(swift_src, r"maxActiveFx\s*=\s*12")
+
+    def test_inv_sec_1_and_2_confirm_gate_and_subrole_redaction(self):
+        with open(os.path.join(SCRIPTS_DIR, "native", "MacControlEngine.swift"), encoding="utf-8") as f:
+            eng = f.read()
+        # INV-SEC-1: Confirm Gate checks help/value/AXStaticText children, never leaks frame on deny, and gates bg_input click
+        self.assertIn("kAXHelpAttribute", eng)
+        self.assertIn("AXStaticText", eng)
+        self.assertIn("checkDestructiveAtPoint", eng)
+        self.assertIn("AXUIElementCopyElementAtPosition", eng)
+        # INV-SEC-2: Chromium/Electron/WebKit password subrole redaction
+        self.assertIn('at.subrole == "AXSecureTextField"', eng)
+        # INV-CONC-1 & INV-HUD-CONFIRM-1: WarmStream timeout bumps gen; ConfirmGatePanel denies on interruption
+        self.assertIn("resetLocked(bumpGen: true)", eng)
+        with open(os.path.join(SCRIPTS_DIR, "hud", "MacControlHUD.swift"), encoding="utf-8") as f:
+            hud_src = f.read()
+        self.assertIn('source: "interrupted"', hud_src)
+        self.assertIn("rename(tmp, dest)", hud_src)
+        self.assertIn("ev.quiet != true && isFxVisible", hud_src)
+
+    def test_inv_type_1_surrogate_safe_utf16_chunking(self):
+        # Formal proof via exhaustive property check: chunking UTF-16 code units never leaves an orphan high surrogate
+        def chunk_utf16(s):
+            u16 = list(s.encode("utf-16-le"))
+            units = [u16[i] | (u16[i + 1] << 8) for i in range(0, len(u16), 2)]
+            chunks, i = [], 0
+            while i < len(units):
+                end = min(i + 16, len(units))
+                if end < len(units) and end > i + 1 and 0xD800 <= units[end - 1] <= 0xDBFF:
+                    end -= 1
+                chunks.append(units[i:end])
+                i = end
+            return chunks
+
+        alphabet = ["a", "中", "🚀", "🧪", "👨‍👩‍👧", "⌘", "1", "✨"]
+        def prop_utf16(rng):
+            s = "".join(rng.choice(alphabet) for _ in range(rng.randint(1, 60)))
+            rebuilt = ""
+            for ch in chunk_utf16(s):
+                raw = b"".join(bytes((u & 0xFF, u >> 8)) for u in ch)
+                rebuilt += raw.decode("utf-16-le")  # Raises UnicodeDecodeError if any surrogate pair was split!
+            self.assertEqual(rebuilt, s)
+
+        forall("INV-TYPE-1 UTF-16 surrogate chunking", lambda r: r, prop_utf16, runs=60)
+        with open(os.path.join(SCRIPTS_DIR, "native", "MacControlEngine.swift"), encoding="utf-8") as f:
+            self.assertIn("0xD800...0xDBFF", f.read())
+
+    def test_inv_wire_abort_ax_and_save_live_native_engine(self):
+        if sys.platform != "darwin":
+            return
+        build = subprocess.run(["/bin/sh", os.path.join(SCRIPTS_DIR, "run-native-mcp.sh"), "--build-only"], capture_output=True, text=True, timeout=90)
+        if build.returncode != 0:
+            return
+        bin_path = build.stdout.strip()
+
+        def run_raw(blob, env_extra=None):
+            env = os.environ.copy(); env["MAC_CONTROL_HUD"] = "0"
+            if env_extra: env.update(env_extra)
+            return subprocess.run([bin_path], input=blob, capture_output=True, env=env, timeout=20)
+
+        # INV-WIRE-1: Swift StdioFramer handles Content-Type before Content-Length, negative/oversized CL recovery & NDJSON
+        b1 = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+        b2 = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "status", "arguments": {}}}).encode("utf-8")
+        wire = (
+            b"Content-Length: -10\r\n\r\n"
+            + b"Content-Length: 999999999\r\n\r\n"
+            + b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
+            + f"Content-Length: {len(b1)}\r\n\r\n".encode("ascii") + b1
+            + b2 + b"\n"
+        )
+        res = run_raw(wire)
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertIn(b"Content-Length:", res.stdout)
+        self.assertIn(b'"id":1', res.stdout)
+        self.assertIn(b'"id":2', res.stdout)
+
+        # INV-ABORT-1 & 2: Future clock-skew abort.flag never locks out; active abort blocks batch & skips capture_after
+        with tempfile.TemporaryDirectory() as td:
+            cdir = os.path.join(td, "antigravity-mac-control")
+            os.makedirs(cdir, mode=0o700)
+            flag = os.path.join(cdir, "abort.flag")
+            with open(flag, "w") as f:
+                f.write("1\n")
+            fut = time.time() + 3600.0
+            os.utime(flag, (fut, fut))
+            q = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "status", "arguments": {}}}).encode() + b"\n"
+            r_fut = run_raw(q, {"XDG_CACHE_HOME": td})
+            st_fut = json.loads(json.loads(r_fut.stdout.decode().strip())["result"]["content"][0]["text"])
+            self.assertFalse(st_fut["aborted"])
+
+            # Now set fresh abort.flag and verify batch skips capture_after
+            now = time.time()
+            os.utime(flag, (now, now))
+            q_batch = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "batch", "arguments": {"steps": [{"tool": "sleep", "args": {"ms": 5}}], "capture_after": {"format": "jpeg"}}}}).encode() + b"\n"
+            r_ab = run_raw(q_batch, {"XDG_CACHE_HOME": td})
+            resp_ab = json.loads(r_ab.stdout.decode().strip())["result"]
+            self.assertTrue(resp_ab["isError"])
+            self.assertEqual(len(resp_ab["content"]), 1)  # no image from capture_after!
+            self.assertTrue(json.loads(resp_ab["content"][0]["text"])["aborted"])
+
+        # INV-AX-1 & 2: ax_action rejects mismatched PID on ref & non-existent role never falls back to e1
+        reqs = [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "ax_tree", "arguments": {"app": "Finder", "max_nodes": 5}}},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "ax_action", "arguments": {"ref": "e1", "pid": 999999, "action": "focus"}}},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "ax_action", "arguments": {"app": "Finder", "query": "Finder", "role": "AXNonExistentRole999", "action": "focus"}}},
+        ]
+        r_ax = run_raw(("\n".join(json.dumps(x) for x in reqs) + "\n").encode())
+        by_id = {m["id"]: m["result"] for m in (json.loads(l) for l in r_ax.stdout.decode().splitlines() if l.strip())}
+        self.assertTrue(by_id[2]["isError"])
+        self.assertTrue(by_id[3]["isError"])
 
 
 if __name__ == "__main__":

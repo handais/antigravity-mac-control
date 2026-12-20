@@ -3,7 +3,7 @@
     "Stop": [
       {
         "type": "command",
-        "command": "python3 ./scripts/stop-modifier-guard.py",
+        "command": "/bin/sh ./scripts/stop-modifier-guard.sh",
         "timeout": 5
       }
     ]

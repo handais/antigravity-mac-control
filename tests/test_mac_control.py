@@ -57,7 +57,12 @@ class TestPluginManifestAndStructure(unittest.TestCase):
         self.assertIn("mac-control-modifier-guard", hooks)
         self.assertIn("mac-control-hud-observer", hooks)
         stop_handlers = hooks["mac-control-modifier-guard"]["Stop"]
-        self.assertTrue(all(h["command"].startswith("python3 ./scripts/") for h in stop_handlers))
+        self.assertTrue(
+            all(
+                h["command"].startswith(("python3 ./scripts/", "/bin/sh ./scripts/"))
+                for h in stop_handlers
+            )
+        )
 
     def test_skill_frontmatter_and_executable_bits(self):
         skill_path = os.path.join(PLUGIN_ROOT, "skills", "mac-control", "SKILL.md")

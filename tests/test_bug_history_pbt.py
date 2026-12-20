@@ -290,6 +290,190 @@ class TestBugHistoryPBT(unittest.TestCase):
                     fp = os.path.join(snap_dir, fn)
                     self.assertTrue(os.path.isfile(fp) and os.path.getsize(fp) > 1000, f"Bad snapshot: {fn}")
 
+    def test_b19_to_b22_capture_regressions(self):
+        # B19: json_escape handles ASCII control chars (0x01-0x1f, 0x7f), quotes, backslashes, newlines
+        def prop_ctrl(rng):
+            s = "".join(rng.choice(["a", '"', "\\", "\n", "\r", "\t", "\x01", "\x07", "\x1f", "\x7f", "中"]) for _ in range(rng.randint(1, 24)))
+            r = self._sh_func('json_escape "$TEST_STR"', env={"TEST_STR": s})
+            self.assertEqual(r.returncode, 0)
+            parsed = json.loads(f'{{"s": "{r.stdout}"}}')
+            self.assertIsInstance(parsed["s"], str)
+        forall("B19 json_escape control chars", lambda r: r, prop_ctrl, runs=15)
+
+        # B20: find_app_window_id skips <=0, minimized, offscreen, tiny (<20px), prefers main+largest
+        with tempfile.TemporaryDirectory() as td:
+            fake_pboo = os.path.join(td, "peekaboo")
+            payload = {"windows": [
+                {"window_id": -1, "isMainWindow": True, "bounds": {"width": 900, "height": 900}},
+                {"window_id": 10, "isMainWindow": True, "isMinimized": True, "bounds": {"width": 900, "height": 900}},
+                {"window_id": 11, "isMainWindow": True, "isOnScreen": False, "bounds": {"width": 900, "height": 900}},
+                {"window_id": 12, "isMainWindow": True, "bounds": {"width": 10, "height": 10}},
+                {"window_id": 13, "isMainWindow": False, "isOnScreen": True, "bounds": {"width": 1200, "height": 800}},
+                {"window_id": 14, "isMainWindow": True, "isOnScreen": True, "bounds": {"width": 500, "height": 400}},
+            ]}
+            with open(fake_pboo, "w", encoding="utf-8") as f:
+                f.write(f"#!/bin/sh\ncat <<'JSON'\n{json.dumps(payload)}\nJSON\n")
+            os.chmod(fake_pboo, 0o755)
+            r = self._sh_func('find_app_window_id "Notes"', env={"PATH": f"{td}:{os.environ.get('PATH', '')}"})
+            self.assertEqual(r.returncode, 0)
+            self.assertEqual(r.stdout.strip(), "14")
+
+        # B21 (Counterexample #5): read_png_dims preserves img_path ($1) on non-PNG sips fallback
+        with tempfile.TemporaryDirectory() as td:
+            non_png = os.path.join(td, "fake.jpg")
+            with open(non_png, "wb") as f:
+                f.write(b"\xff\xd8\xff\xe0" + b"\x00" * 32)
+            r = self._sh_func(f'read_png_dims "{non_png}"')
+            self.assertEqual(r.returncode, 0)
+            self.assertRegex(r.stdout.strip(), r"^\d+ \d+$")
+
+        # B22: --quality rejects out-of-range and non-numeric values with exit 2
+        for bad_q in ("0", "-5", "101", "abc", ""):
+            p = subprocess.run([self.capture_sh, "--quality", bad_q, "/tmp/x.jpg"], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2)
+            self.assertFalse(json.loads(p.stdout)["ok"])
+
+    def test_b23_to_b24_proxy_framing_abort_and_mutating_gate(self):
+        # B23 (Counterexample #18): Content-Type before Content-Length, oversized CL rejection, O(N) NDJSON
+        def make_pipe(data):
+            r_fd, w_fd = os.pipe()
+            os.write(w_fd, data)
+            os.close(w_fd)
+            return os.fdopen(r_fd, "rb", buffering=0)
+
+        body = json.dumps({"jsonrpc": "2.0", "id": 9, "method": "ping"}).encode("utf-8")
+        wire = (
+            b"Content-Length: 99999999999\r\n\r\n"
+            + b"Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
+            + f"Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+            + body
+            + b'{"jsonrpc":"2.0","id":10,"method":"ping"}\n'
+        )
+        with make_pipe(wire) as f:
+            rdr = self.proxy.FrameReader(f)
+            raw1, b1 = rdr.next_frame()
+            raw2, b2 = rdr.next_frame()
+            self.assertEqual(self.proxy.safe_json(b1)["id"], 9)
+            self.assertGreater(len(raw1), len(b1))  # detects Content-Length even with Content-Type first
+            self.assertEqual(self.proxy.safe_json(b2)["id"], 10)
+            self.assertEqual(len(raw2.strip()), len(b2))
+
+        # B24 (Counterexamples #6, #7, #10): future clock-skew abort never locks out; ALL 18 mutating tools gated
+        with tempfile.TemporaryDirectory() as td:
+            old_cache = self.proxy.hud.CACHE_DIR
+            try:
+                self.proxy.hud.CACHE_DIR = td
+                flag = os.path.join(td, "abort.flag")
+                with open(flag, "w") as f:
+                    f.write("1\n")
+                future_ts = time.time() + 3600.0
+                os.utime(flag, (future_ts, future_ts))
+                self.assertFalse(self.proxy._is_abort_active(ttl=15.0))
+                self.assertTrue(os.path.exists(flag))  # never unlinked on negative age
+            finally:
+                self.proxy.hud.CACHE_DIR = old_cache
+
+        mutating_tools = (
+            "click", "move", "drag", "swipe", "scroll", "type", "paste", "hotkey",
+            "set_value", "perform_action", "app", "window", "menu", "dock", "dialog", "space", "clipboard", "agent",
+        )
+        for t in mutating_tools:
+            self.assertNotIn(t, self.proxy._READ_ONLY_TOOLS, f"Mutating tool {t} must not bypass gate")
+
+        # Live proxy test: previously unguarded tools (set_value, app, clipboard) blocked in background/abort mode
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = os.path.join(td, "fake-pboo")
+            with open(fake_bin, "w", encoding="utf-8") as f:
+                f.write("#!/usr/bin/env python3\nimport sys\nfor line in sys.stdin:\n  pass\n")
+            os.chmod(fake_bin, 0o755)
+            env = os.environ.copy()
+            env.update({"MAC_CONTROL_HUD": "0", "MAC_CONTROL_MODE": "background", "PYTHONDONTWRITEBYTECODE": "1"})
+            reqs = [
+                {"jsonrpc": "2.0", "id": i + 1, "method": "tools/call", "params": {"name": t, "arguments": {}}}
+                for i, t in enumerate(("set_value", "app", "clipboard", "dialog"))
+            ]
+            # Send with Content-Type before Content-Length to prove #18 end-to-end!
+            blob = b""
+            for r in reqs:
+                b = json.dumps(r).encode("utf-8")
+                blob += b"Content-Type: application/json\r\n" + f"Content-Length: {len(b)}\r\n\r\n".encode("ascii") + b
+            res = subprocess.run([sys.executable, os.path.join(SCRIPTS_DIR, "peekaboo-mcp-proxy.py"), fake_bin], input=blob, capture_output=True, env=env, timeout=10)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertIn(b"Content-Length:", res.stdout)
+            for t in ("set_value", "app", "clipboard", "dialog"):
+                self.assertIn(f"'{t}' blocked in background mode".encode("utf-8"), res.stdout)
+
+    def test_b25_to_b28_hud_hooks_lock_and_doctor(self):
+        # B25 (Counterexamples #12, #25): _update_cfg never leaks env vars; bool scroll; dangling symlink rejection
+        old_cfg = self.hud.CONFIG_FILE
+        old_env = {k: os.environ.get(k) for k in ("MAC_CONTROL_HUD", "MAC_CONTROL_HUD_MODE", "MAC_CONTROL_MODE")}
+        try:
+            with tempfile.TemporaryDirectory() as td:
+                self.hud.CONFIG_FILE = os.path.join(td, "hud.json")
+                os.environ["MAC_CONTROL_HUD"] = "0"
+                os.environ["MAC_CONTROL_MODE"] = "dry_run"
+                self.hud.set_mode("quiet")
+                with open(self.hud.CONFIG_FILE, encoding="utf-8") as f:
+                    saved = json.load(f)
+                self.assertEqual(saved["mode"], "quiet")
+                self.assertTrue(saved["enabled"])
+                self.assertEqual(saved["execMode"], "drive")
+        finally:
+            self.hud.CONFIG_FILE = old_cfg
+            self.hud._ENABLE_CACHE = self.hud._MODE_CACHE = self.hud._EXEC_MODE_CACHE = None
+            for k, v in old_env.items():
+                if v is None: os.environ.pop(k, None)
+                else: os.environ[k] = v
+
+        ev_sc = self.hud.format_peekaboo_event("scroll", {"direction": "down", "amount": True})
+        self.assertNotIn("True", ev_sc["detail"])
+
+        # B26 (Counterexample #30 + P0-5): quoted separators never false-trigger; shell prefilter skips open without -a
+        for false_cmd in (
+            'git commit -m "docs; open -a Notes"',
+            "echo 'foo | peekaboo click --coords 1,2'",
+            "openssl rand -hex 16",
+            "open README.md",
+        ):
+            self.assertIsNone(self.hook._detect_desktop_command(false_cmd), f"False positive: {false_cmd}")
+        self.assertIsNotNone(self.hook._detect_desktop_command("env FOO=1 sudo nohup open -a Safari"))
+        r_sh = subprocess.run(["/bin/sh", os.path.join(SCRIPTS_DIR, "hud-command-hook.sh")], input=json.dumps({"toolCall": {"args": {"CommandLine": "openssl version"}}}), text=True, capture_output=True)
+        self.assertEqual((r_sh.returncode, r_sh.stdout), (0, ""))
+
+        # B27 (Counterexamples #22, #25): stop-modifier-guard respects quiet mode
+        guard = load_script_module("pbt_guard", "stop-modifier-guard.py")
+        with tempfile.TemporaryDirectory() as td:
+            old_m = os.environ.get("MAC_CONTROL_HUD_MODE")
+            try:
+                os.environ.pop("MAC_CONTROL_HUD_MODE", None)
+                with open(os.path.join(td, "hud.json"), "w", encoding="utf-8") as f:
+                    json.dump({"mode": "quiet"}, f)
+                self.assertTrue(guard._is_quiet_mode(td))
+                os.environ["MAC_CONTROL_HUD_MODE"] = "full"
+                self.assertFalse(guard._is_quiet_mode(td))
+            finally:
+                if old_m is None: os.environ.pop("MAC_CONTROL_HUD_MODE", None)
+                else: os.environ["MAC_CONTROL_HUD_MODE"] = old_m
+
+        # B28 (Counterexamples #26, #27, #31): dead-PID lock reclaimed fast; doctor checks all 4 wrappers
+        doctor = load_script_module("pbt_doctor", "doctor.py")
+        wrappers = doctor.check_mcp_wrappers()
+        self.assertEqual(set(wrappers.keys()), {"run-native-mcp.sh", "run-peekaboo-mcp.sh", "hud-command-hook.sh", "stop-modifier-guard.sh"})
+        self.assertTrue(all(wrappers.values()))
+        if sys.platform == "darwin" and shutil.which("swiftc"):
+            with tempfile.TemporaryDirectory() as td:
+                cdir = os.path.join(td, "antigravity-mac-control")
+                lock_d = os.path.join(cdir, "engine-build.lock.d")
+                os.makedirs(lock_d)
+                with open(os.path.join(lock_d, "pid"), "w", encoding="utf-8") as f:
+                    f.write("999999\n")  # guaranteed dead PID
+                env = os.environ.copy(); env["XDG_CACHE_HOME"] = td
+                t0 = time.monotonic()
+                p = subprocess.run(["/bin/sh", os.path.join(SCRIPTS_DIR, "run-native-mcp.sh"), "--build-only"], capture_output=True, text=True, env=env, timeout=90)
+                self.assertEqual(p.returncode, 0, p.stderr)
+                self.assertFalse(os.path.exists(lock_d))
+                self.assertLess(time.monotonic() - t0, 60.0)
+
 
 if __name__ == "__main__":
     unittest.main()

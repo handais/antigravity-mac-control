@@ -1,88 +1,70 @@
 #!/bin/sh
+# Build-on-demand launcher for the native Swift macOS Computer Use MCP server.
 set -eu
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
-SWIFT_SRC="$SCRIPT_DIR/native/MacControlEngine.swift"
+SRC="$SCRIPT_DIR/native/MacControlEngine.swift"
 CACHE_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/antigravity-mac-control"
-
-if [ ! -f "$SWIFT_SRC" ]; then
-  echo "[mac-control] Missing native engine source: $SWIFT_SRC" >&2
-  exit 1
-fi
-
-HASH="$(shasum -a 256 "$SWIFT_SRC" | awk '{print substr($1, 1, 12)}')"
-BIN_PATH="$CACHE_DIR/mac-control-engine-$HASH"
-
-if [ -x "$BIN_PATH" ]; then
-  if [ "${1:-}" = "--build-only" ]; then
-    printf '%s\n' "$BIN_PATH"
-    exit 0
-  fi
-  exec "$BIN_PATH" "$@"
-fi
-
-mkdir -p "$CACHE_DIR"
-chmod 700 "$CACHE_DIR" 2>/dev/null || true
-
+BIN_PATH="$CACHE_DIR/MacControlEngine"
+HASH_FILE="$CACHE_DIR/native-engine.sha256"
+STAT_FILE="$CACHE_DIR/native-engine.stat"
 LOCK_DIR="$CACHE_DIR/engine-build.lock.d"
-LOCK_ACQUIRED=0
-cleanup_lock() {
-  if [ "$LOCK_ACQUIRED" -eq 1 ]; then
-    rmdir "$LOCK_DIR" 2>/dev/null || true
-  fi
+
+if [ "${1:-}" = "--print-config" ]; then
+  cat <<EOF
+{
+  "mcpServers": {
+    "mac-control-native": { "command": "$SCRIPT_DIR/run-native-mcp.sh", "args": [] },
+    "mac-control-peekaboo": { "command": "$SCRIPT_DIR/run-peekaboo-mcp.sh", "args": [] }
+  }
 }
-trap cleanup_lock EXIT INT TERM
-
-WAITED=0
-while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-  if [ -x "$BIN_PATH" ]; then
-    if [ "${1:-}" = "--build-only" ]; then
-      printf '%s\n' "$BIN_PATH"
-      exit 0
-    fi
-    exec "$BIN_PATH" "$@"
-  fi
-  WAITED=$((WAITED + 1))
-  if [ "$WAITED" -ge 150 ]; then
-    echo "[mac-control] Timed out waiting for native engine build lock" >&2
-    exit 1
-  fi
-  sleep 0.3
-done
-LOCK_ACQUIRED=1
-
-if [ ! -x "$BIN_PATH" ]; then
-  SWIFTC_BIN="$(command -v swiftc 2>/dev/null || true)"
-  if [ -z "$SWIFTC_BIN" ]; then
-    echo "[mac-control] swiftc not found; install Xcode Command Line Tools (xcode-select --install)." >&2
-    exit 127
-  fi
-  TMP_BIN="${BIN_PATH}.tmp.$$"
-  rm -f "$TMP_BIN"
-  "$SWIFTC_BIN" -O -swift-version 5 \
-    -framework AppKit \
-    -framework CoreGraphics \
-    -framework ApplicationServices \
-    -framework ScreenCaptureKit \
-    -framework ImageIO \
-    -framework UniformTypeIdentifiers \
-    "$SWIFT_SRC" -o "$TMP_BIN" >&2
-  chmod 755 "$TMP_BIN"
-  mv -f "$TMP_BIN" "$BIN_PATH"
-  for OLD in "$CACHE_DIR"/mac-control-engine-*; do
-    [ -e "$OLD" ] || continue
-    case "$OLD" in
-      "$BIN_PATH"|"$BIN_PATH".tmp.*) ;;
-      *) rm -f "$OLD" 2>/dev/null || true ;;
-    esac
-  done
-fi
-
-cleanup_lock
-LOCK_ACQUIRED=0
-
-if [ "${1:-}" = "--build-only" ]; then
-  printf '%s\n' "$BIN_PATH"
+EOF
   exit 0
 fi
+
+[ "$(uname -s)" = "Darwin" ] || { echo "[mac-control-native] macOS is required." >&2; exit 1; }
+mkdir -p -m 700 "$CACHE_DIR" 2>/dev/null || true
+
+SRC_SIG="$(stat -f '%m:%z' "$SRC" 2>/dev/null || echo '0:0')"
+CACHED_SIG=""; CACHED_HASH=""
+[ -r "$STAT_FILE" ] && read -r CACHED_SIG CACHED_HASH < "$STAT_FILE" 2>/dev/null || true
+if [ -n "$CACHED_HASH" ] && [ "$CACHED_SIG" = "$SRC_SIG" ]; then
+  SRC_HASH="$CACHED_HASH"
+else
+  SRC_HASH="$(shasum -a 256 "$SRC" | awk '{print $1}')"
+  printf '%s %s\n' "$SRC_SIG" "$SRC_HASH" > "$STAT_FILE.tmp.$$" 2>/dev/null && mv -f "$STAT_FILE.tmp.$$" "$STAT_FILE" 2>/dev/null || true
+fi
+
+TMP_BIN=""
+cleanup_lock() { [ -n "$TMP_BIN" ] && rm -f "$TMP_BIN" 2>/dev/null || true; rm -rf "$LOCK_DIR" 2>/dev/null || true; }
+
+if [ ! -x "$BIN_PATH" ] || [ "$(cat "$HASH_FILE" 2>/dev/null || true)" != "$SRC_HASH" ]; then
+  command -v swiftc >/dev/null 2>&1 || { echo "[mac-control-native] swiftc not found (install Xcode CLI tools)." >&2; exit 127; }
+  WAITED=0
+  while ! mkdir "$LOCK_DIR" 2>/dev/null; do
+    LPID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [ -n "$LPID" ] && ! kill -0 "$LPID" 2>/dev/null; then rm -rf "$LOCK_DIR" 2>/dev/null || true; continue; fi
+    LOCK_MTIME="$(stat -f %m "$LOCK_DIR" 2>/dev/null || echo 0)"
+    [ $(( $(date +%s) - LOCK_MTIME )) -gt 120 ] && { rm -rf "$LOCK_DIR" 2>/dev/null || true; continue; }
+    WAITED=$((WAITED + 1)); [ "$WAITED" -gt 300 ] && { rm -rf "$LOCK_DIR" 2>/dev/null || true; break; }
+    sleep 0.1
+  done
+  printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
+  trap cleanup_lock EXIT INT TERM
+  if [ ! -x "$BIN_PATH" ] || [ "$(cat "$HASH_FILE" 2>/dev/null || true)" != "$SRC_HASH" ]; then
+    TMP_BIN="$BIN_PATH.tmp.$$"
+    swiftc -O "$SRC" -o "$TMP_BIN" \
+      -framework Foundation -framework AppKit -framework CoreGraphics -framework ApplicationServices \
+      -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers >&2
+    chmod 700 "$TMP_BIN"
+    mv -f "$TMP_BIN" "$BIN_PATH"
+    TMP_BIN=""
+    printf '%s\n' "$SRC_HASH" > "$HASH_FILE"
+  fi
+  cleanup_lock
+  trap - EXIT INT TERM
+fi
+
+if [ "${1:-}" = "--build-only" ]; then printf '%s\n' "$BIN_PATH"; exit 0; fi
+export MAC_CONTROL_SCRIPTS_DIR="$SCRIPT_DIR"
 exec "$BIN_PATH" "$@"

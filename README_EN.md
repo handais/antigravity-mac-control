@@ -15,7 +15,7 @@
 
 # Antigravity Mac Control — Background macOS Computer Use & Desktop Automation MCP Plugin
 
-**`antigravity-mac-control` v2.0** gives **Google Antigravity (`agy`)**, **Claude Code**, **Cursor**, and any MCP client a **non-disruptive, high-speed macOS Computer Use** layer. Combining a native Swift background MCP engine (`ScreenCaptureKit` ~94ms in-memory JPEG capture even for occluded windows, zero-focus `AXUIElement` actions, `CGEvent.postToPid` background input with chunked Unicode for CJK IME safety, and a single-turn `batch` tool) with a **CLI-first** workflow, polite user-yield `Peekaboo` fallback, quiet click-through **Swift HUD overlay**, and a CoreGraphics stuck-modifier `Stop` hook—it pairs natively with [**`antigravity-feishu-remote`**](https://github.com/handais/antigravity-feishu-remote) for mobile-to-Mac remote control without interrupting your desktop work.
+**`antigravity-mac-control` v2.2** gives **Google Antigravity (`agy`)**, **Claude Code**, **Cursor**, and **Codex** an **ultra-lightweight (~335 KB Swift), non-disruptive macOS Computer Use** layer. Its native Swift background MCP engine delivers **4.6ms warm `SCStream` + `VideoToolbox` capture**, **Set-of-Mark (`som: true`) numbered AX overlays**, `region` cropping & `skip_if_unchanged` zero-token checks, **8.8ms batch-IPC `AXUIElement` trees**, `CGEvent.postToPid` background input (CJK IME safe), `batch + wait_for_change` with **instant physical mouse takeover**, **4 execution safety modes** (`guide` / `dry_run` / `background` / `drive`), an **un-bypassable local physical Confirm Gate**, a **Double-Esc kill switch + modifier release**, and `--print-config`—pairing natively with [**`antigravity-feishu-remote`**](https://github.com/handais/antigravity-feishu-remote) for mobile-to-Mac remote control.
 
 ---
 
@@ -97,7 +97,7 @@ agy plugin validate ~/.gemini/config/plugins/mac-control --strict --json
   - **`native` (`scripts/run-native-mcp.sh` + `scripts/native/MacControlEngine.swift`)**: High-speed, non-disruptive Swift MCP engine exposing `windows` (<10ms `CGWindowList`), `capture` (in-memory `ScreenCaptureKit` JPEG/PNG inline response in 1 turn, even for occluded background windows), `ax_tree` / `ax_action` (zero-focus `AXUIElement` interaction), `bg_input` (`CGEvent.postToPid` + chunked Unicode typing), and `batch` (multi-step execution + after-capture in 1 round-trip).
   - **`peekaboo` (`scripts/run-peekaboo-mcp.sh` + `scripts/peekaboo-mcp-proxy.py`)**: Transparent `peekaboo mcp serve` proxy with polite user-yield (`CGEventSourceSecondsSinceLastEventType`), cached modifier cleanup, and live HUD feedback.
 - **Live Swift HUD (`scripts/hud/MacControlHUD.swift` + `scripts/hud.py`)**: Click-through (`ignoresMouseEvents = true`), non-focus-stealing (`.accessory`), screenshot-safe (`sharingType = .none`) overlay supporting both `full` mode and pill-only `quiet` mode (`hud.py quiet`).
-- **Skill (`skills/mac-control/SKILL.md` + `references/app-cli-cheatsheet.md`)**: Enforces CLI-first execution (e.g., official `/Applications/Obsidian.app/Contents/MacOS/obsidian-cli`, `open -a` to un-minimize Dock Electron windows), Retina `scaleX` coordinate conversion, and CJK IME-safe `click + paste`.
+- **Skill (`skills/mac-control/SKILL.md` + `references/app-cli-cheatsheet.md` + `references/model-routing.md`)**: Enforces CLI-first execution, multi-model routing (`Orchestrator` / `Neon` / `Hydrogen` / Gemini Live API), Retina `scaleX` coordinate conversion, and CJK IME-safe input.
 - **Rules (`rules/AGENTS.md`)**: Guardrails against bypassing security gates, exposing secrets, or leaving modifier keys stuck.
 - **Lifecycle Hooks (`hooks.json`)**:
   - `mac-control-hud-observer` (`PreToolUse` on `run_command` via `scripts/hud-command-hook.sh`): shell pre-filter short-circuits non-desktop commands in ~1-2ms with zero Python startup and zero stdout.
@@ -125,35 +125,40 @@ Builds a clean `dist/mac-control-<version>.zip` excluding `.git`, `.github`, `te
 
 ---
 
-## v2.0 Measured Latency Benchmarks (Apple Silicon macOS)
+## v1.1 → v2.0 → v2.1 Measured Latency Benchmarks (Apple Silicon macOS)
 
-| Operation | v1.1 | v2.0 | Speedup / Savings |
-|---|---|---|---|
-| **Window enumeration** | `156.0 ms` (`peekaboo list`) | **`15.1 ms`** (`native:windows`) | **10.3x faster** |
-| **Visual inspection turn** | `413.1 ms` PNG + extra `read_file` turn | **`93.9 ms` / `323 KB`** (`native:capture` inline JPEG) | **4.4x faster + 1 fewer LLM turn** |
-| **AX tree lookup** | Full-screen screenshot required | **`59.6 ms`** (`native:ax_tree`, 30 nodes) | **0 screenshots / 0 cursor move** |
-| **Disk screenshot (`capture.sh`)** | `413.1 ms` / `1,443 KB` (PNG) | **`183.4 ms` / `348 KB`** (`--jpeg`) | **2.25x faster / 4.1x smaller** |
-| **`PreToolUse` hook (non-GUI cmd)** | `16.9 ms` (Python cold start) | **`5.2 ms`** (shell fast filter) | **3.2x faster** |
-| **`Stop` hook (no GUI activity)** | `37.2 ms` | **`17.5 ms`** (stat-first short-circuit) | **2.1x faster** |
+| Operation | v1.1 | v2.0 | **v2.1** | Speedup / Savings |
+|---|---|---|---|---|
+| **Warm `SCStream` capture** | `413.1 ms` PNG + `read_file` | `93.9 ms` / `323 KB` | **`4–10 ms` engine (`~4.6 ms` buffered RPC)** | **~10–20x faster** vs v2.0 |
+| **Compact capture (`max_width=1280`)** | `1,443 KB` PNG | `323.4 KB` | **`13 ms` engine / `161.4 KB`** | **50% smaller** vs v2.0 |
+| **Static check (`skip_if_unchanged`)** | Full resend | Full resend | **`0.3 ms` RPC / `0 B`** | **100% vision tokens saved** |
+| **AX tree lookup (30 nodes)** | Full screenshot | `59.6 ms` | **`8.0 ms` engine (`8.8 ms` RPC)** | **6.8x faster** (batch Mach IPC) |
+| **Window enumeration** | `156.0 ms` | `15.1 ms` | **`<15 ms`** (`native:windows`) | **10.3x faster** vs v1.1 |
+| **`PreToolUse` / `Stop` hooks** | `16.9 ms` / `37.2 ms` | `5.2 ms` / `17.5 ms` | **`5.2 ms` / `17.5 ms`** | **3.2x / 2.1x faster** vs v1.1 |
+
+### Recommended Multi-Model Routing (Antigravity / Gemini 4)
+
+See [`skills/mac-control/references/model-routing.md`](./skills/mac-control/references/model-routing.md):
+- **General Desktop Tasks**: Antigravity **`Orchestrator`** (`Gemini 4 Neon` planner + `Gemini 4 Hydrogen` fast executor).
+- **Mechanical Control Loops (0 Vision Tokens)**: `Gemini 4 Hydrogen (Low)` / `flash` subagents + `ax_tree` + `batch(wait_for_change)`.
+- **Complex Visual Grounding**: `capture(max_width=1280, skip_if_unchanged=true)` first → zoom only target `region` at `scale=2.0` if needed.
+- **Voice + Live Screen Co-Driving**: Connect **Gemini Live API** (`BidiGenerateContent` + Async Function Calling) to `scripts/run-native-mcp.sh` for warm `SCStream` + `annotate` + Double-Esc kill switch.
 
 ### Using `mac-control_native` in Other MCP Clients (Claude Code, Cursor, Codex)
 
-```json
-{
-  "mcpServers": {
-    "mac-control-native": {
-      "command": "/bin/sh",
-      "args": ["~/.gemini/config/plugins/mac-control/scripts/run-native-mcp.sh"]
-    }
-  }
-}
+Print a ready-to-paste `mcpServers` JSON config in one command:
+
+```bash
+~/.gemini/config/plugins/mac-control/scripts/run-native-mcp.sh --print-config
+# Or export both native + peekaboo:
+python3 ~/.gemini/config/plugins/mac-control/scripts/doctor.py --print-config
 ```
 
 ---
 
-## Comparison: Why `antigravity-mac-control` v2.0?
+## Comparison: Why `antigravity-mac-control` v2.1?
 
-| Dimension | Foreground Vision Agents | Browser-Only Automation (`/browser`) | **`antigravity-mac-control` v2.0** |
+| Dimension | Foreground Vision Agents | Browser-Only Automation (`/browser`) | **`antigravity-mac-control` v2.1** |
 |---|---|---|---|
 | **Background Non-Interference** | Hijacks cursor, focus & active Space | Web tabs only | **`AXUIElement` + `CGEvent.postToPid`**, plus **polite user-yield** on fallback |
 | **End-to-End Speed** | Separate screenshot + `read_file` every step | No native macOS UI | **`batch` + inline `ScreenCaptureKit` JPEG** in 1 MCP turn (~94ms capture) |
@@ -165,13 +170,13 @@ Builds a clean `dist/mac-control-<version>.zip` excluding `.git`, `.github`, `te
 
 ## FAQ
 
-### How does `antigravity-mac-control` v2.0 operate macOS apps in the background without hijacking my mouse or focus?
+### How does `antigravity-mac-control` v2.1 operate macOS apps in the background without hijacking my mouse or focus?
 
-v2.0 uses a 4-tier routing strategy: **① Native CLI / `/browser`** → **② `AXUIElement` (`ax_tree` + `ax_action`)** to press buttons or set values without moving the cursor or touching the clipboard → **③ `ScreenCaptureKit` + `CGEvent.postToPid` (`bg_input`)** to capture even occluded background windows and deliver clicks, scrolls, hotkeys, and chunked Unicode text straight to the target PID without raising windows or stealing focus → **④ `Peekaboo` foreground fallback** guarded by `CGEventSourceSecondsSinceLastEventType` polite user-yield and optional `hud.py quiet` pill-only mode.
+v2.1 uses a 4-tier routing strategy: **① Native CLI / `/browser`** → **② `AXUIElement` (`ax_tree` + `ax_action`)** to press buttons or set values without moving the cursor or touching the clipboard → **③ `SCStream` + `CGEvent.postToPid` (`bg_input`)** to capture even occluded background windows and deliver clicks, scrolls, hotkeys, and chunked Unicode text straight to the target PID without raising windows or stealing focus (plus `annotate`, destructive-button guards, and Double-Esc abort) → **④ `Peekaboo` foreground fallback** guarded by `CGEventSourceSecondsSinceLastEventType` polite user-yield and optional `hud.py quiet` pill-only mode.
 
 ### How is `antigravity-mac-control` different from Google Antigravity's built-in `/browser` or upstream Peekaboo?
 
-`/browser` only automates web pages, whereas `mac-control` automates native macOS apps (`Obsidian`, `Finder`, `Xcode`, Electron clients, etc.). Compared to calling raw upstream `Peekaboo`, `mac-control` v2.0 adds a **native Swift background engine** (`ScreenCaptureKit`, `AXUIElement`, `postToPid`, `batch`), **1x Retina/JPEG auto-resampling**, **CJK IME protection**, **polite user-yield**, a **privacy-redacted Swift HUD**, and **`Stop` hook modifier cleanup**—all usable from `agy` CLI, Claude Code, Cursor, or remotely via `antigravity-feishu-remote`.
+`/browser` only automates web pages, whereas `mac-control` automates native macOS apps (`Obsidian`, `Finder`, `Xcode`, Electron clients, etc.). Compared to calling raw upstream `Peekaboo`, `mac-control` v2.1 adds a **native Swift background engine** (`SCStream`, `AXUIElement`, `postToPid`, `batch`, `annotate`), **1x Retina/JPEG auto-resampling**, **CJK IME protection**, **polite user-yield**, a **Double-Esc kill switch**, a **privacy-redacted Swift HUD**, and **`Stop` hook modifier cleanup**—all usable from `agy` CLI, Claude Code, Cursor, or remotely via `antigravity-feishu-remote`.
 
 ### Why do macOS Computer Use agents often misclick on Retina displays?
 
