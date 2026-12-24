@@ -25,6 +25,7 @@ SECRET_RULES = [
     ("secret-token", re.compile(r"\b(?:" + r"ghp_[A-Za-z0-9]{20,}|github_" + r"pat_[A-Za-z0-9_]{20,}|sk-[A-Za-z0-9]{20,}|xox[baprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16})\b")),
     ("private-key", re.compile(r"BEGIN [A-Z ]*" + r"PRIVATE KEY")),
     ("feishu-hex-id", re.compile(r"\b(?:" + r"cli_[0-9a-f]{12,}|" + r"ou_[0-9a-f]{16,}|" + r"oc_[0-9a-f]{16,}|" + r"om_[0-9a-f]{16,})\b")),
+    ("work-env-leak", re.compile(r"\b(?:" + r"et" + r"x|" + r"turbo" + r"x|" + r"fs" + r"db|" + r"sim" + r"wave|" + r"uvm" + r"_error)\b", re.IGNORECASE)),
 ]
 
 FORBIDDEN_RUNTIME_FILES = ("hud.json", ".env", ".env.local", "hud.sock", "hud.pid")

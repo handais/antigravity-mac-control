@@ -41,24 +41,8 @@ if not cands: sys.exit(1)
 print(max(cands)[4])
 PY
 }
-get_display_geometry() {
-  python3 - "${1:-1}" <<'PY'
-import ctypes, sys
-class P(ctypes.Structure): _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
-class S(ctypes.Structure): _fields_ = [("w", ctypes.c_double), ("h", ctypes.c_double)]
-class R(ctypes.Structure): _fields_ = [("o", P), ("s", S)]
-cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-cg.CGGetActiveDisplayList.argtypes = [ctypes.c_uint32, ctypes.POINTER(ctypes.c_uint32), ctypes.POINTER(ctypes.c_uint32)]
-cg.CGDisplayBounds.restype, cg.CGDisplayBounds.argtypes, cg.CGMainDisplayID.restype = R, [ctypes.c_uint32], ctypes.c_uint32
-arr, cnt, idx = (ctypes.c_uint32 * 16)(), ctypes.c_uint32(0), max(1, int(sys.argv[1]))
-did = arr[idx - 1] if (cg.CGGetActiveDisplayList(16, arr, ctypes.byref(cnt)) == 0 and cnt.value > 0 and idx <= cnt.value) else (arr[0] if cnt.value > 0 else cg.CGMainDisplayID())
-r = cg.CGDisplayBounds(did)
-print(f"{int(round(r.o.x))} {int(round(r.o.y))} {int(round(r.s.w))} {int(round(r.s.h))}")
-PY
-}
 get_logical_display_size() {
-  geom="$(get_display_geometry "${1:-1}" 2>/dev/null || true)"; set -- $geom
-  [ "$#" -ge 4 ] && printf '%s %s\n' "$3" "$4" || printf '0 0\n'
+  python3 -c 'import sys; sys.path.insert(0, sys.argv[1]); import doctor; d = doctor.get_display_info(); i = int(sys.argv[2]) - 1; r = d[i if 0 <= i < len(d) else 0]; print(r["logicalWidth"], r["logicalHeight"])' "${MAC_CONTROL_SCRIPTS_DIR:-$(dirname "$(realpath "$0" 2>/dev/null || printf %s "$0")")}" "${1:-1}" 2>/dev/null || printf '0 0\n'
 }
 get_cached_logical_display_size() {
   if [ "$#" -ge 3 ]; then req_pw="$1"; req_ph="$2"; disp="${3:-1}"; else req_pw=""; req_ph=""; disp="${1:-1}"; fi
@@ -125,7 +109,7 @@ if [ -n "$WINDOW_APP" ] && [ -z "$WINDOW_ID" ]; then
 fi
 if [ "${MAC_CONTROL_HUD:-1}" != "0" ]; then
   HUD_SOCK="${XDG_CACHE_HOME:-$HOME/.cache}/antigravity-mac-control/hud.sock"
-  [ "$(printf '%s' "$HUD_SOCK" | LC_ALL=C wc -c | tr -d ' ')" -ge 100 ] && HUD_SOCK="/tmp/ag-mc-$(id -u)/hud.sock"
+  [ "$(printf '%s' "$HUD_SOCK" | LC_ALL=C wc -c | tr -d ' ')" -ge 100 ] && HUD_SOCK="$(getconf DARWIN_USER_TEMP_DIR | sed 's:/*$::')/ag-mc-$(id -u)/hud.sock"
   [ -S "$HUD_SOCK" ] && (python3 -c 'import socket,sys;s=socket.socket(socket.AF_UNIX,socket.SOCK_DGRAM);s.setblocking(False);s.sendto(sys.argv[2].encode(),sys.argv[1]);s.close()' "$HUD_SOCK" "{\"event\":\"capture_flash\",\"detail\":\"$(json_escape "${WINDOW_APP:-${REGION:-Display $DISPLAY_IDX}}")\"}" >/dev/null 2>&1 &) || true
 fi
 

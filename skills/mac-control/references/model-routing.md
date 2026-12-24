@@ -1,4 +1,4 @@
-# Multi-Model Routing & Composition Guide (`mac-control` v2.2.0)
+# Multi-Model Routing & Composition Guide (`mac-control` v2.3.0)
 
 Pairing the right model tier with the right `mac-control` tool path cuts end-to-end latency by 3–10x while saving 60–90% vision tokens and keeping accuracy high on small controls.
 
@@ -16,11 +16,35 @@ Pairing the right model tier with the right `mac-control` tool path cuts end-to-
 
 ---
 
-## 2. Token & Latency Optimization Playbook
+## 2. Fast Helium Subagent Delegation & Reuse Recipe (Antigravity `invoke_subagent`)
+
+When the user's main session runs on a heavyweight planner (e.g. `Gemini Neon (High)` / `Carbon`), keep 1–2 step lookups inline, and delegate **3+ step** GUI loops to a clean short-context subagent pinned to `Gemini Helium (Low)`. For follow-up GUI tasks in the same conversation, **reuse the existing `Fast Desktop Operator` subagent via `send_message`** instead of spawning a new one:
+
+```text
+invoke_subagent(
+  TypeName="self",
+  Role="Fast Desktop Operator",
+  Model="Gemini Helium (Low)",   # upgrade to "Gemini Helium (Medium)" for dense Electron/Canvas UIs; fallback "flash"
+  Prompt="Target app/window: <...>. Goal: <...>. Prefer mac-control_native: ax_tree(format='lines') or capture(ocr_only=true), bg_input(action='type', key_mode='auto') for VNC/X11/remote desktops, Mini-DSL batch (smart_click, scroll_until, if_element, if_text, recipe), and incremental observe_diff replies. Never call reset-modifiers.py or sleep after MCP calls, and never click security/TCC/payment dialogs. Return concise JSON summary."
+)
+```
+
+### Measured Benchmark (Same 4-Step `windows` → `ax_tree` → `capture(som=true)` + Vision → `capture(skip_if_unchanged=true)` Workflow)
+
+| Metric | `Gemini Neon (High)` | `Gemini Helium (Low)` | Speedup / Delta |
+| --- | --- | --- | --- |
+| **Pure LLM Turn Time (6 turns)** | **42.0 s** (7.00 s/turn) | **19.0 s** (3.17 s/turn) | **2.21× faster** (−55% LLM latency) |
+| **Multimodal Vision Parsing Turn** | 10.0 s | 3.0 s | **3.33× faster** |
+| **Output Tokens (6 turns)** | 2,012 | 1,204 | **−40% output tokens** |
+| **Task Accuracy** | 4/4 steps accurate | 4/4 steps accurate | Identical structured JSON & SoM reading |
+
+---
+
+## 3. Token & Latency Optimization Playbook
 
 1. **Zero-Screenshot First (`ax_tree` Batch IPC + `bg_input`)**:
    - Always check `ax_tree` before calling `capture` on native AppKit/macOS apps (Finder, System Settings, Xcode, Slack/Obsidian chrome).
-   - If the exact ref is known (`e3`), chain `ax_action` + `wait_for_change` + follow-up step in a single `batch` call.
+   - If the label or ref is known, chain the steps in a single `batch` call with `observe: true`; the reply carries the settled tree, so no verification turn is needed.
 
 2. **Two-Stage Vision Zoom (`max_width` → `region`)**:
    - First look: `capture(max_width=1280, quality=0.72, skip_if_unchanged=true)`.

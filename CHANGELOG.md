@@ -4,6 +4,46 @@ All notable changes to **Mac Desktop Control (`mac-control`)** are documented in
 
 ---
 
+## [Unreleased]
+
+---
+
+## [2.3.0] - 2026-12-24
+
+### Added / 新增
+- **Multi-Agent Single-Broker Concurrency (`MacControlEngine --broker`, `lease`)**: Concurrent agents automatically share one persistent broker daemon over a private Unix socket with L0 lock-free parallel reads (per-client isolated AX refs & `FrameHashCache`), L1 per-app FIFO locks, L2 serialized foreground micro-transactions with queue handoff & `0x4D434147` `CGEvent` tagging, and L3 short-TTL exclusive `lease` (`acquire`/`renew`/`release`/`list`).
+- **Mini-DSL `batch` & Parameterized Self-Healing Recipes**: Added `smart_click` (AX → Vision OCR fallback), `scroll_until`, `if_element` / `if_text`, `click_template` (grayscale NCC), per-step `optional` / `fallback`, and `save_recipe` / `recipe` / `params` / `recipe_action` stored under `~/.config/antigravity-mac-control/recipes/`.
+- **Remote Desktop Hardware Scancode Typing & Local Custom App Registry**: Added US-ANSI hardware scancode typing + temporary ASCII input-source guard for ≤160-char ASCII commands (`bg_input(action="type", key_mode="auto")`), extensible via `~/.config/antigravity-mac-control/remote-apps.json` or `MAC_CONTROL_REMOTE_APPS`.
+- **Ultra-Compact AX & Incremental Diffs**: Added `ax_tree(format="lines")` (~65% fewer tokens) and default `observe_diff: true` incremental UI diffs (~70–90% fewer tokens vs full trees), plus Tier-0 GUI bypass cheatsheet (`references/tier0-bypass-cheatsheet.md`).
+- **Fewer model turns**: `capture` lists visible text as `screenText` (`"label @x,y"`), so clients that save images to a file need no extra `read_file` turn (`text: false` or `MAC_CONTROL_CAPTURE_TEXT=0` turns it off). `ax_action` / `bg_input` / `batch` now return the resulting UI by default (`observe: false` to skip), with `screenText` for web, Electron, canvas and remote-desktop windows. The Peekaboo proxy appends the same text to actions and `image` (`MAC_CONTROL_OBSERVE=0` to disable).
+- `batch` documents every step type and its arguments in the tool schema; English app names such as "Finder" find localized windows.
+- **`observe: true`** on `ax_action` / `bg_input` / `batch`: returns the settled AX tree with fresh refs in the same reply, saving the follow-up `ax_tree` turn.
+- `ax_tree(verbose: true)` restores the full node fields; the launcher warms Vision OCR in the background after a build (`--warm-ocr`).
+
+### Improved / 优化
+- **Capture & Window Pipeline Performance**: Added 50 ms `CGWindowList` micro-cache (`windows` sub-millisecond), 6-slot cross-`max_width` warm `SCStream` reuse, per-target stream cooldowns, parallel OCR + JPEG encoding, GPU-aligned `ocr_only` captures, and `Fast Desktop Operator` subagent reuse guidance.
+- **Rules & Docs Consistency**: Removed redundant post-MCP `reset-modifiers.py` instructions (already handled automatically by `peekaboo-mcp-proxy.py` and the `Stop` hook), and added automated doc-consistency and expanded privacy-guard tests (`test_multi_agent.py`, `test_llm_turn_reduction.py`, `test_turn_savings.py`).
+- `batch` samples the `wait_for_change` baseline before the preceding action, so fast UI updates no longer run into the 2.5 s timeout; small changes are reported as `changeScale: "minor"` after 0.8 s (pass `min_hamming` to require a large change).
+- Cached ScreenCaptureKit filters: single captures ~75 ms → ~40 ms. `ax_tree` reads value and visible children in one IPC, and queries stop at the first match (~68 ms → ~2 ms).
+- OCR results are reused for pixel-identical frames.
+- Window captures reuse their filter for every window (~88 ms → ~40 ms for windows that macOS omits from its single-window query; those were also treated as unknown elsewhere).
+- Merged four HUD config caches into one, shared the frame/bounds/timing helpers, and replaced six overlapping test files with `test_bug_properties.py` (one property per fixed bug), `test_invariants.py` (exhaustive checks and Z3 proofs, `pip install z3-solver`), `test_engine.py` and `test_plugin.py`.
+
+### Changed / 变更
+- `ax_tree` omits `frame` (when `cx`/`cy` exist), `enabled: true`, `focused: false` and menu/scroll actions by default (~40% smaller for typical apps).
+
+### Fixed / 修复
+- `click_text` no longer accepts a garbled substring from fast OCR over an exact match from accurate OCR.
+- **Peekaboo gate bypasses**: escaped method names, JSON-RPC batches, lone surrogates and non-object arguments reached Peekaboo in `guide` / `dry_run` / `background` or after an abort. The gate now parses every candidate message, refuses what it cannot parse, and re-checks the abort flag after the polite wait.
+- **Confirm Gate**: covers 清倒废纸篓 / 立即删除 / Delete Immediately / Empty Bin, and `bg_input` Return, Space, typed newlines and Finder's delete shortcuts, which previously pressed a destructive default button unchecked.
+- `open_app` inside `batch` launched apps in `guide` / `dry_run`; it now previews, and opens without activation in `background`.
+- The HUD PID file could name an unrelated process (or 0 / -1), which `stop` would then signal; the executable is now verified.
+- Extreme coordinates, window ids and regions crashed the engine.
+- `skip_if_unchanged` compared with the previous frame, hiding slow drift; it now compares with the last image the model received and reports small differences as `contentChanged`.
+- Guide-mode highlights from Peekaboo calls never appeared; the Stop hook ignored persisted quiet mode; long cache paths gave the scripts and the engine different HUD sockets; numeric and string request ids collided; concurrent config writes lost updates.
+
+---
+
 ## [2.2.0] - 2026-12-18
 
 ### Added / 新增

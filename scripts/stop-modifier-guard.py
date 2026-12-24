@@ -12,26 +12,45 @@ def _consume_gui_activity_fast(max_age_sec=600.0):
     try: os.unlink(path)
     except OSError: pass
     return (0.0 <= (time.time() - st.st_mtime) <= float(max_age_sec)), cdir
-def _resolve_socket_path_fast(cdir):
-    cand = os.path.join(cdir, "hud.sock")
+def _fnv1a_hex(s):
+    h = 14695981039346656037
+    for b in s.encode("utf-8"): h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
+    return f"{h & 0xFFFFFFFFFFFF:012x}"
+def _resolve_socket_path_fast(cdir, name="hud.sock"):
+    cdir = os.path.normpath(cdir)
+    cand = os.path.join(cdir, name)
     if len(cand.encode("utf-8")) < 100: return cand
     base = None
-    if hasattr(os, "confstr"):
-        try: base = os.confstr("CS_DARWIN_USER_TEMP_DIR")
-        except (OSError, ValueError): base = None
+    try: base = os.confstr(65537)  # _CS_DARWIN_USER_TEMP_DIR, as in hud.py
+    except (OSError, ValueError): pass
     sdir = os.path.join((base or "/tmp").rstrip(os.sep), f"ag-mc-{os.getuid()}")
     try:
         st = os.lstat(sdir)
         if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid(): return ""
     except OSError: return ""
-    return os.path.join(sdir, "hud.sock")
-def _is_quiet_mode(cdir):
-    em = os.environ.get("MAC_CONTROL_HUD_MODE", "").strip().lower()
-    if em in ("quiet", "silent", "minimal"): return True
-    if em in ("full", "normal", "fx"): return False
+    return os.path.join(sdir, f"b-{_fnv1a_hex(cdir)}.sock" if name == "broker.sock" else name)
+def _other_agents_busy(cdir):
+    sock_path = _resolve_socket_path_fast(cdir, "broker.sock")
+    if not sock_path or not os.path.exists(sock_path): return False
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     try:
-        with open(os.path.join(cdir, "hud.json"), "r", encoding="utf-8") as f:
-            return str(json.load(f).get("mode", "")).strip().lower() in ("quiet", "silent", "minimal")
+        s.settimeout(0.15); s.connect(sock_path)
+        s.sendall(b'{"jsonrpc":"2.0","id":1,"method":"broker/status","params":{}}\n')
+        buf = b""
+        while b"\n" not in buf and len(buf) < 65536:
+            chunk = s.recv(4096)
+            if not chunk: break
+            buf += chunk
+        res = json.loads(buf.split(b"\n", 1)[0]).get("result") or {}
+        return bool(res.get("activeMutatingOps", 0) > 0 or res.get("activeForeground") or res.get("activeLeases", 0) > 0)
+    except Exception: return False
+    finally: s.close()
+def _is_quiet_mode():
+    em = os.environ.get("MAC_CONTROL_HUD_MODE", "").strip().lower()
+    if em in ("quiet", "full"): return em == "quiet"
+    try:
+        with open(os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "antigravity-mac-control", "hud.json"), "r", encoding="utf-8") as f:
+            return str(json.load(f).get("mode", "")).strip().lower() == "quiet"
     except Exception: return False
 def _notify_hud_session_end(sock_path, quiet=False):
     if os.environ.get("MAC_CONTROL_HUD", "").strip().lower() in ("0", "false", "off", "no") or not sock_path or not os.path.exists(sock_path): return
@@ -48,13 +67,15 @@ def main():
     try:
         if p.get("continuationActive") is True or p.get("continuation_active") is True or p.get("fullyIdle") is False or p.get("fully_idle") is False: return
         if sys.platform == "darwin":
+            cdir = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "antigravity-mac-control")
+            if _other_agents_busy(cdir): return
             active, cdir = _consume_gui_activity_fast()
             if not active: return
             spec = importlib.util.spec_from_file_location("reset_modifiers", os.path.join(SCRIPT_DIR, "reset-modifiers.py"))
             if spec and spec.loader:
                 mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-                if any(mod.read_modifier_state()[1].values()): mod.check_and_reset(check_only=False, force=False)
-            _notify_hud_session_end(_resolve_socket_path_fast(cdir), quiet=_is_quiet_mode(cdir))
+                mod.check_and_reset(check_only=False, force=True)
+            _notify_hud_session_end(_resolve_socket_path_fast(cdir), quiet=_is_quiet_mode())
     except Exception as exc: print(f"[mac-control-modifier-guard] Ignored error: {exc}", file=sys.stderr)
     finally: sys.stdout.write("{}\n"); sys.stdout.flush()
 if __name__ == "__main__": main(); sys.exit(0)

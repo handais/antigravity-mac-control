@@ -131,8 +131,8 @@ Builds a clean `dist/mac-control-<version>.zip` excluding `.git`, `.github`, `te
 |---|---|---|---|---|
 | **Warm `SCStream` capture** | `413.1 ms` PNG + `read_file` | `93.9 ms` / `323 KB` | **`4–10 ms` engine (`~4.6 ms` buffered RPC)** | **~10–20x faster** vs v2.0 |
 | **Compact capture (`max_width=1280`)** | `1,443 KB` PNG | `323.4 KB` | **`13 ms` engine / `161.4 KB`** | **50% smaller** vs v2.0 |
-| **Static check (`skip_if_unchanged`)** | Full resend | Full resend | **`0.3 ms` RPC / `0 B`** | **100% vision tokens saved** |
-| **AX tree lookup (30 nodes)** | Full screenshot | `59.6 ms` | **`8.0 ms` engine (`8.8 ms` RPC)** | **6.8x faster** (batch Mach IPC) |
+| **Static check (`skip_if_unchanged`)** | Full resend | Full resend | **`~3.6 ms` RPC / `0 B`** | **100% vision tokens saved** |
+| **AX tree lookup** | Full screenshot | `59.6 ms` | **`5–60 ms`** (varies by app and node count; Finder, 80 nodes: `35–60 ms`) | **Batch Mach IPC, no screenshot** |
 | **Window enumeration** | `156.0 ms` | `15.1 ms` | **`<15 ms`** (`native:windows`) | **10.3x faster** vs v1.1 |
 | **`PreToolUse` / `Stop` hooks** | `16.9 ms` / `37.2 ms` | `5.2 ms` / `17.5 ms` | **`5.2 ms` / `17.5 ms`** | **3.2x / 2.1x faster** vs v1.1 |
 

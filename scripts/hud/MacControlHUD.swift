@@ -18,9 +18,10 @@ private func writeCacheFile(_ name: String, _ text: String) {
     let dest = "\(dir)/\(name)", tmp = "\(dest).tmp.\(getpid())", fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
     if fd >= 0 { _ = text.withCString { Darwin.write(fd, $0, strlen($0)) }; close(fd); chmod(tmp, 0o600); rename(tmp, dest) }
 }
+private let gAgentEventMagic: Int64 = 0x4D434147
 private func releaseAllModifierKeys() {
     for kc: CGKeyCode in [55, 54, 56, 60, 58, 61, 59, 62] {
-        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: false) { ev.flags = []; ev.post(tap: .cghidEventTap) }
+        if let ev = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: false) { ev.flags = []; ev.setIntegerValueField(.eventSourceUserData, value: gAgentEventMagic); ev.post(tap: .cghidEventTap) }
     }
 }
 private func writeConfirmDecision(confirmId: String, decision: String, source: String) {
@@ -422,6 +423,7 @@ final class HudController: NSObject {
         setupSocket()
         keyMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] ev in
             guard ev.keyCode == 53, let s = self else { return }
+            if ev.cgEvent?.getIntegerValueField(.eventSourceUserData) == gAgentEventMagic { return }
             DispatchQueue.main.async {
                 guard s.isAgentGuiActiveRecently() else { s.lastEscTime = 0; return }
                 let now = CFAbsoluteTimeGetCurrent()

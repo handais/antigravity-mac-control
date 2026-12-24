@@ -25,7 +25,7 @@ fi
 [ "$(uname -s)" = "Darwin" ] || { echo "[mac-control-native] macOS is required." >&2; exit 1; }
 mkdir -p -m 700 "$CACHE_DIR" 2>/dev/null || true
 
-SRC_SIG="$(stat -f '%m:%z' "$SRC" 2>/dev/null || echo '0:0')"
+SRC_SIG="$(stat -f '%Fm:%z' "$SRC" 2>/dev/null || echo '0:0')"
 CACHED_SIG=""; CACHED_HASH=""
 [ -r "$STAT_FILE" ] && read -r CACHED_SIG CACHED_HASH < "$STAT_FILE" 2>/dev/null || true
 if [ -n "$CACHED_HASH" ] && [ "$CACHED_SIG" = "$SRC_SIG" ]; then
@@ -53,13 +53,14 @@ if [ ! -x "$BIN_PATH" ] || [ "$(cat "$HASH_FILE" 2>/dev/null || true)" != "$SRC_
   trap cleanup_lock EXIT INT TERM
   if [ ! -x "$BIN_PATH" ] || [ "$(cat "$HASH_FILE" 2>/dev/null || true)" != "$SRC_HASH" ]; then
     TMP_BIN="$BIN_PATH.tmp.$$"
-    swiftc -O "$SRC" -o "$TMP_BIN" \
-      -framework Foundation -framework AppKit -framework CoreGraphics -framework ApplicationServices \
-      -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers >&2
+    CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$CACHE_DIR/clang-module-cache}" swiftc -O "$SRC" -o "$TMP_BIN" \
+      -framework Foundation -framework AppKit -framework Carbon -framework CoreGraphics -framework ApplicationServices \
+      -framework ScreenCaptureKit -framework CoreMedia -framework CoreVideo -framework ImageIO -framework UniformTypeIdentifiers -framework Vision >&2
     chmod 700 "$TMP_BIN"
     mv -f "$TMP_BIN" "$BIN_PATH"
     TMP_BIN=""
     printf '%s\n' "$SRC_HASH" > "$HASH_FILE"
+    "$BIN_PATH" --warm-ocr </dev/null >/dev/null 2>&1 &
   fi
   cleanup_lock
   trap - EXIT INT TERM
@@ -67,4 +68,5 @@ fi
 
 if [ "${1:-}" = "--build-only" ]; then printf '%s\n' "$BIN_PATH"; exit 0; fi
 export MAC_CONTROL_SCRIPTS_DIR="$SCRIPT_DIR"
+export MAC_CONTROL_BIN_HASH="$SRC_HASH"
 exec "$BIN_PATH" "$@"

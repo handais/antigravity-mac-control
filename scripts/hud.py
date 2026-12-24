@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Native macOS HUD client, incremental Swift builder, redactor, and CLI for mac-control."""
-import argparse, ctypes, fcntl, hashlib, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
+import argparse, contextlib, ctypes, fcntl, hashlib, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SWIFT_SRC = os.path.join(SCRIPT_DIR, "hud", "MacControlHUD.swift")
 get_cache_dir = lambda: os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "antigravity-mac-control")
@@ -13,9 +13,8 @@ def _ensure_private_dir(path):
 def _resolve_socket_dir(cache_dir):
     if len(os.path.join(cache_dir, "hud.sock").encode("utf-8")) < 100: return cache_dir
     base = None
-    if hasattr(os, "confstr"):
-        try: base = os.confstr("CS_DARWIN_USER_TEMP_DIR")
-        except (OSError, ValueError): base = None
+    try: base = os.confstr(65537)  # _CS_DARWIN_USER_TEMP_DIR: Python does not know the name, and /tmp would not match the engine
+    except (OSError, ValueError): pass
     short_dir = os.path.join((base or "/tmp").rstrip(os.sep), f"ag-mc-{os.getuid()}")
     if os.path.lexists(short_dir):
         st = os.lstat(short_dir)
@@ -25,67 +24,55 @@ CACHE_DIR, CONFIG_FILE = get_cache_dir(), get_config_file()
 SOCK_DIR = _resolve_socket_dir(CACHE_DIR)
 SOCKET_PATH = os.path.join(SOCK_DIR, "hud.sock")
 PID_PATH, LOCK_PATH, DAEMON_LOCK_PATH, ACTIVITY_PATH = (os.path.join(CACHE_DIR, n) for n in ("hud.pid", "hud-build.lock", "hud-daemon.lock", "last-gui-activity"))
-_ENABLE_CACHE = _MODE_CACHE = _EXEC_MODE_CACHE = _HASH_CACHE = _DGRAM_SOCK = _DGRAM_TARGET = None
-_CFG_TTL_TS, VALID_EXEC_MODES, _SOCK_LOCK = 0.0, ("guide", "dry_run", "background", "drive"), threading.Lock()
+_CFG_CACHE = _HASH_CACHE = _DGRAM_SOCK = _DGRAM_TARGET = None
+_SOCK_LOCK = threading.Lock()
+# key -> (environment override, default, allowed values)
+_CHOICES = {"mode": ("MAC_CONTROL_HUD_MODE", "full", ("full", "quiet")), "execMode": ("MAC_CONTROL_MODE", "drive", ("guide", "dry_run", "background", "drive")), "actionSpeed": ("MAC_CONTROL_ACTION_SPEED", "balanced", ("slow", "balanced", "fast"))}
 _COORD_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
 _KEY_SPLIT_RE, _HUD_BIN_RE = re.compile(r"[,+]"), re.compile(r"^mac-control-hud-[0-9a-f]{12}$")
-_TEXT_COORD_RES = (re.compile(r'"x"\s*:\s*(-?\d+(?:\.\d+)?)\s*,\s*"y"\s*:\s*(-?\d+(?:\.\d+)?)'), re.compile(r"\(\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*\)"), re.compile(r"at\s+(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)"))
 _KEYCAP_MAP = {"cmd": "⌘", "command": "⌘", "shift": "⇧", "alt": "⌥", "option": "⌥", "opt": "⌥", "ctrl": "⌃", "control": "⌃", "fn": "fn", "return": "⏎", "enter": "⏎", "tab": "⇥", "escape": "⎋", "esc": "⎋", "delete": "⌫", "backspace": "⌫", "space": "␣", "arrow_up": "↑", "arrow_down": "↓", "arrow_left": "←", "arrow_right": "→", "up": "↑", "down": "↓", "left": "←", "right": "→"}
 _APP_VERBS = {"launch": "启动应用", "quit": "退出应用", "relaunch": "重启应用", "focus": "聚焦应用", "hide": "隐藏应用", "unhide": "显示应用", "switch": "切换应用", "list": "列出应用"}
 _WIN_VERBS = {"focus": "聚焦窗口", "move": "移动窗口", "resize": "调整窗口大小", "set-bounds": "调整窗口区域", "maximize": "最大化窗口", "minimize": "最小化窗口", "close": "关闭窗口"}
 _SPECIAL_TITLES = {"menu": "操作菜单栏", "dock": "操作 Dock", "dialog": "处理弹窗", "space": "切换桌面空间", "perform_action": "执行控件动作"}
-def _read_disk_cfg_raw():
+_norm = lambda v: str(v or "").strip().lower()
+@contextlib.contextmanager
+def _locked(path):
+    _ensure_private_dir(os.path.dirname(path))
+    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), "w") as lf:
+        fcntl.flock(lf, fcntl.LOCK_EX); yield
+def _read_config():
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f: d = json.load(f)
-        return d if isinstance(d, dict) else {}
-    except Exception: return {}
-def _load_cfg_cached():
-    global _ENABLE_CACHE, _MODE_CACHE, _EXEC_MODE_CACHE, _CFG_TTL_TS
+    except Exception: d = None
+    d = d if isinstance(d, dict) else {}
+    return {"enabled": bool(d.get("enabled", True)), **{k: v if (v := _norm(d.get(k))) in ok else dflt for k, (_, dflt, ok) in _CHOICES.items()}}
+def _config():
+    global _CFG_CACHE
     now = time.monotonic()
-    if _ENABLE_CACHE and _MODE_CACHE and _EXEC_MODE_CACHE and _ENABLE_CACHE[0] == CONFIG_FILE and (now - _CFG_TTL_TS) < 0.5:
-        return _ENABLE_CACHE[3], _MODE_CACHE[3], _EXEC_MODE_CACHE[3]
-    try:
-        st = os.stat(CONFIG_FILE); key = (CONFIG_FILE, st.st_mtime_ns, st.st_size)
-        if _ENABLE_CACHE and _ENABLE_CACHE[:3] == key and _MODE_CACHE and _MODE_CACHE[:3] == key and _EXEC_MODE_CACHE and _EXEC_MODE_CACHE[:3] == key:
-            _CFG_TTL_TS = now; return _ENABLE_CACHE[3], _MODE_CACHE[3], _EXEC_MODE_CACHE[3]
-        d = _read_disk_cfg_raw()
-        en = bool(d.get("enabled", True))
-        mode = m if (m := str(d.get("mode", "full")).strip().lower()) in ("full", "quiet") else "full"
-        ex = e if (e := str(d.get("execMode", "drive")).strip().lower()) in VALID_EXEC_MODES else "drive"
-        _ENABLE_CACHE, _MODE_CACHE, _EXEC_MODE_CACHE, _CFG_TTL_TS = (*key, en), (*key, mode), (*key, ex), now
-        return en, mode, ex
-    except OSError:
-        _ENABLE_CACHE = _MODE_CACHE = _EXEC_MODE_CACHE = None; return True, "full", "drive"
+    if _CFG_CACHE and _CFG_CACHE[0] == CONFIG_FILE and now - _CFG_CACHE[2] < 0.5: return _CFG_CACHE[3]
+    try: st = os.stat(CONFIG_FILE); sig = (st.st_mtime_ns, st.st_size)
+    except OSError: sig = None
+    cfg = _CFG_CACHE[3] if _CFG_CACHE and _CFG_CACHE[:2] == (CONFIG_FILE, sig) else _read_config()
+    _CFG_CACHE = (CONFIG_FILE, sig, now, cfg); return cfg
 def is_enabled():
     if sys.platform != "darwin": return False
-    ev = os.environ.get("MAC_CONTROL_HUD", "").strip().lower()
+    ev = _norm(os.environ.get("MAC_CONTROL_HUD"))
     if ev in ("0", "false", "off", "no"): return False
-    return True if ev in ("1", "true", "on", "yes") else _load_cfg_cached()[0]
-def get_mode():
-    ev = os.environ.get("MAC_CONTROL_HUD_MODE", "").strip().lower()
-    return ev if ev in ("full", "quiet") else _load_cfg_cached()[1]
-def get_exec_mode():
-    ev = os.environ.get("MAC_CONTROL_MODE", "").strip().lower()
-    return ev if ev in VALID_EXEC_MODES else _load_cfg_cached()[2]
-def _update_cfg(**updates):
-    global _ENABLE_CACHE, _MODE_CACHE, _EXEC_MODE_CACHE, _CFG_TTL_TS
-    _ENABLE_CACHE = _MODE_CACHE = _EXEC_MODE_CACHE = None; _CFG_TTL_TS = 0.0
-    disk = _read_disk_cfg_raw()
-    m, e = str(disk.get("mode", "full")).strip().lower(), str(disk.get("execMode", "drive")).strip().lower()
-    data = {"enabled": bool(disk.get("enabled", True)), "mode": m if m in ("full", "quiet") else "full", "execMode": e if e in VALID_EXEC_MODES else "drive", **updates}
-    _ensure_private_dir(os.path.dirname(CONFIG_FILE))
-    tmp = f"{CONFIG_FILE}.tmp.{os.getpid()}"
-    with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f, indent=2); f.write("\n")
-    os.chmod(tmp, 0o600); os.replace(tmp, CONFIG_FILE)
-def set_enabled(enabled): _update_cfg(enabled=bool(enabled))
-def set_mode(mode):
-    n = str(mode or "full").strip().lower()
-    if n not in ("full", "quiet"): raise ValueError(f"Invalid HUD mode: {mode}")
-    _update_cfg(mode=n)
-def set_exec_mode(exec_mode):
-    n = str(exec_mode or "drive").strip().lower()
-    if n not in VALID_EXEC_MODES: raise ValueError(f"Invalid execution mode: {exec_mode}")
-    _update_cfg(execMode=n)
+    return ev in ("1", "true", "on", "yes") or _config()["enabled"]
+def get_setting(key):
+    env, _, ok = _CHOICES[key]; ev = _norm(os.environ.get(env))
+    return ev if ev in ok else _config()[key]
+def set_config(**updates):
+    """Persist validated settings; environment overrides are never written to disk."""
+    global _CFG_CACHE
+    for k, v in updates.items():
+        if k == "enabled": updates[k] = bool(v)
+        elif _norm(v) in _CHOICES[k][2]: updates[k] = _norm(v)
+        else: raise ValueError(f"Invalid {k}: {v}")
+    with _locked(CONFIG_FILE + ".lock"):
+        tmp = f"{CONFIG_FILE}.tmp.{os.getpid()}"; data = {**_read_config(), **updates}
+        with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f, indent=2); f.write("\n")
+        os.chmod(tmp, 0o600); os.replace(tmp, CONFIG_FILE); _CFG_CACHE = None
 def mark_gui_activity():
     try:
         _ensure_private_dir(os.path.dirname(ACTIVITY_PATH))
@@ -95,12 +82,6 @@ def mark_gui_activity():
         try: os.chmod(ACTIVITY_PATH, 0o600)
         except OSError: pass
     except OSError: pass
-def consume_gui_activity(max_age_sec=600.0):
-    try: st = os.stat(ACTIVITY_PATH)
-    except OSError: return False
-    try: os.unlink(ACTIVITY_PATH)
-    except OSError: pass
-    return 0.0 <= (time.time() - st.st_mtime) <= float(max_age_sec)
 def source_hash():
     global _HASH_CACHE
     st = os.stat(SWIFT_SRC); key = (SWIFT_SRC, st.st_mtime_ns, st.st_size)
@@ -115,45 +96,44 @@ def ensure_binary(force_rebuild=False):
     if not force_rebuild and os.path.isfile(target) and os.access(target, os.X_OK): return target
     swiftc = shutil.which("swiftc")
     if not swiftc: raise RuntimeError("swiftc not found")
-    with os.fdopen(os.open(LOCK_PATH, os.O_WRONLY | os.O_CREAT, 0o600), "w", encoding="utf-8") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            if not force_rebuild and os.path.isfile(target) and os.access(target, os.X_OK): return target
-            tmp_bin = f"{target}.tmp.{os.getpid()}"
-            proc = subprocess.run([swiftc, "-O", "-swift-version", "5", "-framework", "AppKit", "-framework", "QuartzCore", SWIFT_SRC, "-o", tmp_bin], capture_output=True, text=True, timeout=60)
-            if proc.returncode != 0:
-                try: os.unlink(tmp_bin)
+    with _locked(LOCK_PATH):
+        if not force_rebuild and os.path.isfile(target) and os.access(target, os.X_OK): return target
+        tmp_bin = f"{target}.tmp.{os.getpid()}"
+        proc = subprocess.run([swiftc, "-O", "-swift-version", "5", "-framework", "AppKit", "-framework", "QuartzCore", SWIFT_SRC, "-o", tmp_bin], capture_output=True, text=True, timeout=60)
+        if proc.returncode != 0:
+            try: os.unlink(tmp_bin)
+            except OSError: pass
+            raise RuntimeError((proc.stderr or proc.stdout or "swiftc failed").strip())
+        if read_pid(): stop_daemon()  # before the swap: a deleted executable can no longer be identified by path
+        os.chmod(tmp_bin, 0o755); os.replace(tmp_bin, target)
+        for e in os.listdir(CACHE_DIR):
+            if _HUD_BIN_RE.match(e) and (full := os.path.join(CACHE_DIR, e)) != target:
+                try: os.unlink(full)
                 except OSError: pass
-                raise RuntimeError((proc.stderr or proc.stdout or "swiftc failed").strip())
-            os.chmod(tmp_bin, 0o755); os.replace(tmp_bin, target)
-            if read_pid(): stop_daemon()
-            for e in os.listdir(CACHE_DIR):
-                if _HUD_BIN_RE.match(e) and (full := os.path.join(CACHE_DIR, e)) != target:
-                    try: os.unlink(full)
-                    except OSError: pass
-            return target
-        finally: fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+        return target
+def _is_hud_process(pid):
+    """A PID file outlives crashes and reboots, so the number alone may belong to any process."""
+    try: buf = ctypes.create_string_buffer(4096); n = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, buf, 4096)
+    except OSError: return False
+    return n > 0 and os.path.basename(buf.value).startswith(b"mac-control-hud-")
 def read_pid():
     if not os.path.isfile(PID_PATH): return None
     try:
         with open(PID_PATH, "r", encoding="utf-8") as f: pid = int(f.read().strip())
-        os.kill(pid, 0); return pid
+        return pid if pid > 1 and _is_hud_process(pid) else None
     except Exception: return None
 is_daemon_running = lambda: bool(read_pid() and os.path.exists(SOCKET_PATH))
 def _start_daemon():
-    _ensure_private_dir(CACHE_DIR); _ensure_private_dir(os.path.dirname(SOCKET_PATH))
-    with os.fdopen(os.open(DAEMON_LOCK_PATH, os.O_WRONLY | os.O_CREAT, 0o600), "w", encoding="utf-8") as lf:
-        fcntl.flock(lf.fileno(), fcntl.LOCK_EX)
-        try:
-            if is_daemon_running(): return True
-            proc = subprocess.Popen([ensure_binary(), "--socket", SOCKET_PATH, "--pid", PID_PATH], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
-            deadline, delay = time.monotonic() + 1.2, 0.005
-            while time.monotonic() < deadline:
-                if proc.poll() is not None: return False
-                if os.path.exists(SOCKET_PATH) and read_pid() == proc.pid: return True
-                time.sleep(delay); delay = min(0.03, delay * 2)
-            return bool(os.path.exists(SOCKET_PATH) and read_pid() == proc.pid)
-        finally: fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
+    _ensure_private_dir(os.path.dirname(SOCKET_PATH))
+    with _locked(DAEMON_LOCK_PATH):
+        if is_daemon_running(): return True
+        proc = subprocess.Popen([ensure_binary(), "--socket", SOCKET_PATH, "--pid", PID_PATH], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, close_fds=True)
+        deadline, delay = time.monotonic() + 1.2, 0.005
+        while time.monotonic() < deadline:
+            if proc.poll() is not None: return False
+            if os.path.exists(SOCKET_PATH) and read_pid() == proc.pid: return True
+            time.sleep(delay); delay = min(0.03, delay * 2)
+        return bool(os.path.exists(SOCKET_PATH) and read_pid() == proc.pid)
 def _spawn_daemon_async():
     try:
         _ensure_private_dir(CACHE_DIR); fd = os.open(DAEMON_LOCK_PATH, os.O_WRONLY | os.O_CREAT, 0o600)
@@ -167,7 +147,7 @@ def _spawn_daemon_async():
     except Exception: return False
 def _encode_payload(payload):
     clean = {k: (v[:180] if isinstance(v, str) else ([str(x)[:16] for x in v[:8]] if isinstance(v, list) else v)) for k, v in payload.items() if v is not None}
-    enc = lambda d: json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    enc = lambda d: json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
     raw = enc(clean)
     for dk in ("detail", "toast", "keycaps"):
         if len(raw) <= 1400: return raw
@@ -200,7 +180,7 @@ def _sendto_socket(raw_bytes):
                 if not reused or attempt == 1: raise
 def send_raw_event(payload, start_if_needed=True, block_on_start=True):
     if not is_enabled(): return False
-    if isinstance(payload, dict) and "quiet" not in payload and get_mode() == "quiet": payload = {**payload, "quiet": True}
+    if isinstance(payload, dict) and "quiet" not in payload and get_setting("mode") == "quiet": payload = {**payload, "quiet": True}
     raw = _encode_payload(payload)
     try: return _sendto_socket(raw)
     except OSError:
@@ -230,7 +210,6 @@ def capture_prepare(wait_sec=0.04):
     except Exception: return False
 parse_coords = lambda v: (float(m.group(1)), float(m.group(2))) if isinstance(v, str) and (m := _COORD_RE.match(v)) else None
 format_hotkey_keycaps = lambda s: [_KEYCAP_MAP.get(t, t.upper()) for t in (p.strip().lower() for p in _KEY_SPLIT_RE.split(s)) if t] if isinstance(s, str) and s.strip() else []
-extract_coords_from_text = lambda t: next(((float(m.group(1)), float(m.group(2))) for pat in _TEXT_COORD_RES if (m := pat.search(t))), None) if isinstance(t, str) else None
 _clip_label = lambda v, limit=36: (s if len(s := " ".join(v.split())) <= limit else s[: limit - 1] + "…") if isinstance(v, str) else ""
 _fmt_pt = lambda c: f"({int(round(c[0]))}, {int(round(c[1]))})"
 
@@ -270,33 +249,25 @@ def format_peekaboo_event(tool_name, arguments):
     if n in _SPECIAL_TITLES:
         return {"event": "action", "action": n, "title": f"✨ {_SPECIAL_TITLES[n]}", "detail": _clip_label(str(a.get("app") or a.get("name") or a.get("action") or "")) or None, "status": "active"}
     return {"event": "action", "action": n or "peekaboo", "title": f"🤖 {n or '桌面操作'}", "detail": _clip_label(str(a.get("app") or "")) or None, "status": "active"}
-def get_primary_logical_size():
-    if sys.platform != "darwin": return 1440, 900
-    try:
-        cg = ctypes.CDLL("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics")
-        class P(ctypes.Structure): _fields_ = [("x", ctypes.c_double), ("y", ctypes.c_double)]
-        class S(ctypes.Structure): _fields_ = [("w", ctypes.c_double), ("h", ctypes.c_double)]
-        class R(ctypes.Structure): _fields_ = [("o", P), ("s", S)]
-        cg.CGMainDisplayID.restype, cg.CGDisplayBounds.restype, cg.CGDisplayBounds.argtypes = ctypes.c_uint32, R, [ctypes.c_uint32]
-        b = cg.CGDisplayBounds(cg.CGMainDisplayID()); return int(round(b.s.w)), int(round(b.s.h))
-    except Exception: return 1440, 900
 def run_demo():
     if not is_enabled(): print(json.dumps({"ok": False, "error": "HUD is disabled or non-macOS"})); return 1
-    ensure_binary(); w, h = get_primary_logical_size(); cx, cy = w * 0.5, h * 0.48
+    ensure_binary(); import doctor; d0 = (doctor.get_display_info() or [{}])[0]; w, h = d0.get("logicalWidth", 1440), d0.get("logicalHeight", 900); cx, cy = w * 0.5, h * 0.48
     for d, ev in ((0.0, format_peekaboo_event("click", {"coords": f"{int(cx-120)},{int(cy-40)}"})), (0.65, format_peekaboo_event("click", {"coords": f"{int(cx+90)},{int(cy-30)}", "double": True})), (0.65, format_peekaboo_event("click", {"coords": f"{int(cx)},{int(cy+70)}", "right": True})), (0.65, format_peekaboo_event("drag", {"from_coords": f"{int(cx-140)},{int(cy+40)}", "to_coords": f"{int(cx+150)},{int(cy-50)}"})), (0.75, format_peekaboo_event("hotkey", {"keys": "cmd,shift,k"})), (0.70, format_peekaboo_event("paste", {"text": "123456789012345678"})), (0.65, format_peekaboo_event("scroll", {"direction": "down", "amount": 3})), (0.55, {"event": "capture_flash", "title": "📸 已截屏", "detail": "HUD 演示", "status": "active"}), (0.70, {"event": "session_end", "title": "✓ 操控完成", "detail": "演示结束", "status": "done"})):
         if d > 0: time.sleep(d)
         send_raw_event(ev, start_if_needed=True)
     time.sleep(1.7); print(json.dumps({"ok": True, "demo": "completed"}, ensure_ascii=False)); return 0
+get_settings = lambda: {"enabled": is_enabled(), **{k: get_setting(k) for k in _CHOICES}, "configPath": CONFIG_FILE}
 def get_status():
     bp, pid, sock = (expected_binary_path() if sys.platform == "darwin" else None), read_pid(), os.path.exists(SOCKET_PATH)
-    return {"ok": True, "platform": sys.platform, "enabled": is_enabled(), "mode": get_mode(), "execMode": get_exec_mode(), "swiftc": shutil.which("swiftc") if sys.platform == "darwin" else None, "binaryPath": bp, "binaryBuilt": bool(bp and os.path.isfile(bp) and os.access(bp, os.X_OK)), "running": bool(pid and sock), "staleSocket": bool(sock and not pid), "pid": pid, "socketPath": SOCKET_PATH, "configPath": CONFIG_FILE}
+    return {"ok": True, "platform": sys.platform, **get_settings(), "swiftc": shutil.which("swiftc") if sys.platform == "darwin" else None, "binaryPath": bp, "binaryBuilt": bool(bp and os.path.isfile(bp) and os.access(bp, os.X_OK)), "running": bool(pid and sock), "staleSocket": bool(sock and not pid), "pid": pid, "socketPath": SOCKET_PATH}
 
 def main():
     p = argparse.ArgumentParser(description="mac-control native HUD controller")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("build").add_argument("--force", action="store_true")
     for n in ("start", "status", "enable", "disable", "quiet", "full", "stop", "capture-prepare", "demo"): sub.add_parser(n)
-    sub.add_parser("exec-mode").add_argument("value", choices=VALID_EXEC_MODES)
+    sub.add_parser("exec-mode").add_argument("value", choices=_CHOICES["execMode"][2])
+    sub.add_parser("action-speed").add_argument("value", choices=_CHOICES["actionSpeed"][2])
     pe = sub.add_parser("emit")
     for fl, kw in (("--event", {"default": "action"}), ("--action", {"default": ""}), ("--title", {}), ("--detail", {}), ("--toast", {}), ("--status", {"default": "active"}), ("--x", {"type": float}), ("--y", {"type": float}), ("--x2", {"type": float}), ("--y2", {"type": float}), ("--keycaps", {}), ("--no-start", {"action": "store_true"})): pe.add_argument(fl, **kw)
     a = p.parse_args()
@@ -308,11 +279,10 @@ def main():
         try: ok = _start_daemon(); print(json.dumps({"ok": ok, "running": is_daemon_running(), "socketPath": SOCKET_PATH})); return 0 if ok else 1
         except Exception as e: print(json.dumps({"ok": False, "error": str(e)}, ensure_ascii=False)); return 1
     if a.cmd == "status": print(json.dumps(get_status(), indent=2, ensure_ascii=False))
-    elif a.cmd in ("enable", "disable"):
-        en = a.cmd == "enable"; set_enabled(en); (not en and stop_daemon())
-        print(json.dumps({"ok": True, "enabled": en, "mode": get_mode(), "configPath": CONFIG_FILE}, ensure_ascii=False))
-    elif a.cmd in ("quiet", "full"): set_mode(a.cmd); print(json.dumps({"ok": True, "enabled": is_enabled(), "mode": get_mode(), "execMode": get_exec_mode(), "configPath": CONFIG_FILE}, ensure_ascii=False))
-    elif a.cmd == "exec-mode": set_exec_mode(a.value); print(json.dumps({"ok": True, "enabled": is_enabled(), "mode": get_mode(), "execMode": get_exec_mode(), "configPath": CONFIG_FILE}, ensure_ascii=False))
+    elif a.cmd in ("enable", "disable", "quiet", "full", "exec-mode", "action-speed"):
+        set_config(**({"enabled": a.cmd == "enable"} if "able" in a.cmd else {"mode": a.cmd} if a.cmd in ("quiet", "full") else {"execMode" if a.cmd == "exec-mode" else "actionSpeed": a.value}))
+        if a.cmd == "disable": stop_daemon()
+        print(json.dumps({"ok": True, **get_settings()}, ensure_ascii=False))
     elif a.cmd == "stop": stop_daemon(); print(json.dumps({"ok": True, "running": False}, ensure_ascii=False))
     elif a.cmd == "capture-prepare": print(json.dumps({"ok": True, "prepared": capture_prepare()}))
     elif a.cmd == "demo": return run_demo()

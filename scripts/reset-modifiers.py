@@ -8,6 +8,8 @@ if sys.platform == "darwin":
     _CG.CGEventSourceFlagsState.restype, _CG.CGEventSourceFlagsState.argtypes = ctypes.c_uint64, [ctypes.c_int32]
     _CG.CGEventCreateKeyboardEvent.restype, _CG.CGEventCreateKeyboardEvent.argtypes = ctypes.c_void_p, [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
     _CG.CGEventSetFlags.argtypes, _CG.CGEventPost.argtypes = [ctypes.c_void_p, ctypes.c_uint64], [ctypes.c_uint32, ctypes.c_void_p]
+    _CG.CGEventSetIntegerValueField.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int64]
+_AGENT_EVENT_MAGIC = 0x4D434147
 def read_modifier_state():
     if sys.platform != "darwin" or _CG is None: return 0, {n: False for n, _, _ in MODIFIERS}
     flags = _CG.CGEventSourceFlagsState(1) | _CG.CGEventSourceFlagsState(0)
@@ -18,7 +20,7 @@ def post_key(keycode, down):
     if _CF is None:
         _CF = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"); _CF.CFRelease.argtypes = [ctypes.c_void_p]
     if ev := _CG.CGEventCreateKeyboardEvent(None, keycode, down):
-        _CG.CGEventSetFlags(ev, 0); _CG.CGEventPost(0, ev); _CF.CFRelease(ev)
+        _CG.CGEventSetFlags(ev, 0); _CG.CGEventSetIntegerValueField(ev, 42, _AGENT_EVENT_MAGIC); _CG.CGEventPost(0, ev); _CF.CFRelease(ev)
 def stuck_keycodes(state, force=False):
     src = state if isinstance(state, dict) else {}
     return [kc for n, _, kcs in MODIFIERS if force or src.get(n) for kc in kcs]
