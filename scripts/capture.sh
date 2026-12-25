@@ -119,13 +119,15 @@ elif [ -n "$REGION" ]; then /usr/sbin/screencapture -x -t "$FMT_FLAG" -R "$REGIO
 else /usr/sbin/screencapture -x -t "$FMT_FLAG" -D "$DISPLAY_IDX" "$OUT_PATH"; MODE="display"; fi
 
 set -- $(read_dims "$FORMAT" "$OUT_PATH"); ORIG_PW="${1:-0}"; ORIG_PH="${2:-0}"
+RESIZED=0
 if [ "$FORMAT" = "jpeg" ]; then
-  if [ "$MAX_WIDTH" -gt 0 ] 2>/dev/null && [ "$ORIG_PW" -gt "$MAX_WIDTH" ]; then sips -s format jpeg -s formatOptions "$QUALITY" --resampleWidth "$MAX_WIDTH" "$OUT_PATH" --out "$OUT_PATH" >/dev/null 2>&1 || true
+  if [ "$MAX_WIDTH" -gt 0 ] 2>/dev/null && [ "$ORIG_PW" -gt "$MAX_WIDTH" ]; then sips -s format jpeg -s formatOptions "$QUALITY" --resampleWidth "$MAX_WIDTH" "$OUT_PATH" --out "$OUT_PATH" >/dev/null 2>&1 && RESIZED=1 || true
   elif [ "$QUALITY" -ne 80 ]; then sips -s format jpeg -s formatOptions "$QUALITY" "$OUT_PATH" --out "$OUT_PATH" >/dev/null 2>&1 || true; fi
 elif [ "$MAX_WIDTH" -gt 0 ] 2>/dev/null && [ "$ORIG_PW" -gt "$MAX_WIDTH" ]; then
-  sips --resampleWidth "$MAX_WIDTH" "$OUT_PATH" --out "$OUT_PATH" >/dev/null 2>&1 || true
+  sips --resampleWidth "$MAX_WIDTH" "$OUT_PATH" --out "$OUT_PATH" >/dev/null 2>&1 && RESIZED=1 || true
 fi
-set -- $(read_dims "$FORMAT" "$OUT_PATH"); PW="${1:-0}"; PH="${2:-0}"
+if [ "$RESIZED" = "1" ]; then set -- $(read_dims "$FORMAT" "$OUT_PATH"); PW="${1:-0}"; PH="${2:-0}"
+else PW="$ORIG_PW"; PH="$ORIG_PH"; fi
 SIZE_BYTES="$(stat -f%z "$OUT_PATH" 2>/dev/null || echo 0)"
 LOGICAL_W=0; LOGICAL_H=0; SCALE_X="1.0"; SCALE_Y="1.0"
 if [ "$MODE" = "display" ]; then

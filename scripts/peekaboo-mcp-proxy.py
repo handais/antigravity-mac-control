@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Transparent MCP stdio proxy for Peekaboo: HUD telemetry, abort/mode gate, broker L2 coordination & stuck-modifier guard."""
+from collections import deque
 import ctypes, importlib.util, json, os, re, select, signal, socket, stat, subprocess, sys, threading, time
 from uuid import uuid4
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -13,6 +14,13 @@ _MAX_CONTENT_LEN = 64 * 1024 * 1024
 _HDR_END_RE, _CLEN_RE = re.compile(rb"\r\n\r\n|\n\n"), re.compile(rb"(?im)^content-length[ \t]*:[ \t]*(\d{1,12})[ \t\r]*$")
 _ID_RE = re.compile(rb'"id"\s*:\s*("[^"\\]*"|-?\d+)')
 _ERR_RE = re.compile(rb'"(?:isError"\s*:\s*true|error"\s*:\s*\{)')
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+_B64_BYTES = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/="
+_id_key = lambda v: str(v) if type(v) is int else json.dumps(v)
+def _is_json_array(body):
+    for b in body:
+        if b not in (32, 9, 10, 13): return b == 91
+    return False
 def _fnv1a_hex(s):
     h = 14695981039346656037
     for b in s.encode("utf-8"): h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
@@ -34,7 +42,7 @@ def _resolve_broker_socket_path():
 class BrokerClient:
     """Optional Unix-socket client to the shared MacControlEngine broker for L2 foreground leases and warm observation."""
     def __init__(self, role="peekaboo"):
-        self._lock, self._sock, self._buf, self._seq, self._role = threading.Lock(), None, b"", 0, role
+        self._lock, self._sock, self._buf, self._seq, self._role = threading.Lock(), None, bytearray(), 0, role
         self._enabled = sys.platform == "darwin" and os.environ.get("MAC_CONTROL_BROKER", "1").strip().lower() not in ("0", "false", "off", "no")
     def _ensure_connected(self, timeout):
         if not self._enabled: return False
@@ -44,7 +52,7 @@ class BrokerClient:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             s.settimeout(timeout); s.connect(sp)
-            self._sock, self._buf = s, b""
+            self._sock = s; self._buf.clear()
             cid = os.environ.get("MAC_CONTROL_AGENT_ID", "").strip()
             cid = f"{cid}-{self._role}-{os.getpid()}" if cid else f"{self._role}-{os.getpid()}"
             ack = self._rpc_locked("broker/hello", {"clientId": cid, "pid": os.getpid(), "env": {}}, timeout)
@@ -58,18 +66,21 @@ class BrokerClient:
         if self._sock is not None:
             try: self._sock.close()
             except OSError: pass
-            self._sock, self._buf = None, b""
+            self._sock = None; self._buf.clear()
     def _rpc_locked(self, method, params, timeout):
         self._seq += 1; rid = f"pb-{self._seq}"
-        wire = json.dumps({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}, ensure_ascii=False, separators=(",", ":")).encode("utf-8") + b"\n"
+        wire = _JSON_ENCODE({"jsonrpc": "2.0", "id": rid, "method": method, "params": params}).encode("utf-8") + b"\n"
         try:
             self._sock.settimeout(timeout); self._sock.sendall(wire)
-            while b"\n" not in self._buf:
+            scan = 0
+            while (nl := self._buf.find(b"\n", scan)) < 0:
+                scan = len(self._buf)
                 chunk = self._sock.recv(65536)
                 if not chunk: self._close_locked(); return None
                 self._buf += chunk
                 if len(self._buf) > _MAX_CONTENT_LEN: self._close_locked(); return None
-            line, self._buf = self._buf.split(b"\n", 1)
+            line = bytes(memoryview(self._buf)[:nl])
+            del self._buf[:nl + 1]
             return json.loads(line).get("result")
         except Exception:
             self._close_locked(); return None
@@ -115,7 +126,7 @@ def _yield_if_user_active(hud_enqueue=None):
         max_w = max(0.3, min(10.0, float(os.environ.get("MAC_CONTROL_YIELD_MAX_WAIT", "3.0"))))
     except ValueError: thresh, max_w = 0.8, 3.0
     deadline, notified = time.monotonic() + max_w, False
-    while time.monotonic() - _LAST_AGENT_INPUT_TS >= 0.6 and (_ACTIVE_BROKER is None or _ACTIVE_BROKER.last_agent_input_age_sec() >= 0.6) and _seconds_since_last_input() < thresh:
+    while time.monotonic() - _LAST_AGENT_INPUT_TS >= 0.6 and _seconds_since_last_input() < thresh and (_ACTIVE_BROKER is None or _ACTIVE_BROKER.last_agent_input_age_sec() >= 0.6):
         if not notified:
             notified = True
             if hud_enqueue: hud_enqueue({"event": "action", "action": "wait", "title": "⏳ 等待用户操作完成", "detail": "检测到键鼠输入", "status": "active"}, True)
@@ -132,7 +143,7 @@ def _is_abort_active(ttl=15.0):
         except OSError: pass
     return False
 def _json_bytes(obj):
-    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
+    return _JSON_ENCODE(obj).encode("utf-8", "replace")
 
 def _frame_response(use_content_length, *parts):
     if use_content_length:
@@ -143,24 +154,52 @@ def _frame_response(use_content_length, *parts):
 def _encode_response(obj, use_content_length):
     return _frame_response(use_content_length, _json_bytes(obj))
 
-_IMAGE_DATA = re.compile(rb'"data"\s*:\s*"([A-Za-z0-9+/=]{65536,})"')
+def _find_large_b64_spans(body):
+    spans, n, pos = [], len(body), 0
+    if n <= 65536: return spans
+    while (idx := body.find(b'"data"', pos)) >= 0:
+        p = idx - 1
+        while p >= 0 and body[p] in (32, 9, 10, 13): p -= 1
+        if p < 0 or body[p] not in (123, 44): pos = idx + 6; continue
+        i = idx + 6
+        while i < n and body[i] in (32, 9, 10, 13): i += 1
+        if i >= n or body[i] != 58: pos = i; continue
+        i += 1
+        while i < n and body[i] in (32, 9, 10, 13): i += 1
+        if i >= n or body[i] != 34: pos = i; continue
+        start = i + 1
+        end = body.find(b'"', start)
+        if end < 0: break
+        if end - start >= 65536 and all(not body[c:min(c + 65536, end)].translate(None, _B64_BYTES) for c in range(start, end, 65536)):
+            spans.append((start, end))
+        pos = end + 1
+    return spans
 
 def _append_observation(body, seen, use_content_length):
     """Keep large unescaped base64 strings out of the JSON decoder and encoder."""
-    match = _IMAGE_DATA.search(body) if len(body) > 65536 else None
-    if match:
-        start, end = match.span(1)
-        marker = uuid4().hex.encode("ascii")
-        envelope = body[:start] + marker + body[end:]
+    spans = _find_large_b64_spans(body)
+    if spans:
+        base = uuid4().hex
+        markers = [f"{base}{i}".encode("ascii") for i in range(len(spans))]
+        mv = memoryview(body)
+        env_parts, cur = [], 0
+        for (start, end), marker in zip(spans, markers):
+            env_parts.append(mv[cur:start]); env_parts.append(marker); cur = end
+        env_parts.append(mv[cur:])
+        envelope = b"".join(env_parts)
     else:
         envelope = body
     msg = json.loads(envelope)
     msg["result"]["content"].append({"type": "text", "text": seen})
     encoded = _json_bytes(msg)
-    if not match: return _frame_response(use_content_length, encoded)
-    prefix, found, suffix = encoded.partition(marker)
-    if not found: return _frame_response(use_content_length, encoded)
-    return _frame_response(use_content_length, prefix, memoryview(body)[start:end], suffix)
+    if not spans: return _frame_response(use_content_length, encoded)
+    out_parts, rest = [], encoded
+    for (start, end), marker in zip(spans, markers):
+        prefix, found, rest = rest.partition(marker)
+        if not found: return _frame_response(use_content_length, encoded)
+        out_parts.append(prefix); out_parts.append(mv[start:end])
+    out_parts.append(rest)
+    return _frame_response(use_content_length, *out_parts)
 
 class FrameReader:
     """Splits a stream into (raw, body) frames: Content-Length (any header order) or O(N) NDJSON."""
@@ -172,18 +211,19 @@ class FrameReader:
     def _take(self, end, start=None):
         raw = bytes(memoryview(self.buf)[self.pos:end]); body = raw.strip() if start is None else raw[start - self.pos:]
         self.pos = self.scan = end; self.body = None
-        if self.pos >= 65536 and self.pos * 2 >= len(self.buf): del self.buf[:self.pos]; self.pos = self.scan = 0
+        if self.pos == len(self.buf): self.buf.clear(); self.pos = self.scan = 0
+        elif self.pos >= 65536 and self.pos * 2 >= len(self.buf): del self.buf[:self.pos]; self.pos = self.scan = 0
         return raw, body
     def _parse(self):
         while self.pos < len(self.buf):
             if self.body: return self._take(self.body[1], self.body[0]) if len(self.buf) >= self.body[1] else None
-            if self.buf[self.pos] in b"Cc":
+            if self.buf[self.pos] in (67, 99):
                 if not (sep := _HDR_END_RE.search(self.buf, self.pos)): return None
-                cl, end = _CLEN_RE.search(bytes(self.buf[self.pos:sep.start()])), sep.end()
+                cl, end = _CLEN_RE.search(self.buf[self.pos:sep.start()]), sep.end()
                 if cl and int(cl[1]) <= _MAX_CONTENT_LEN: self.body = (end, end + int(cl[1]))
                 else: self.pos = self.scan = end
                 if self.body and self.body[0] == self.body[1]: return self._take(end, end)
-            elif (nl := self.buf.find(b"\n", max(self.pos, self.scan))) < 0: self.scan = len(self.buf); return None
+            elif (nl := self.buf.find(b"\n", self.scan)) < 0: self.scan = len(self.buf); return None
             elif (frame := self._take(nl + 1))[1]: return frame
         return None
     def next_frame(self):
@@ -193,7 +233,7 @@ class FrameReader:
         return frame
 def safe_json(data):
     try:
-        o = json.loads(data.decode("utf-8"))
+        o = json.loads(data)
         return o if isinstance(o, dict) else None
     except Exception: return None
 def _extract_reply_meta(body):
@@ -201,7 +241,7 @@ def _extract_reply_meta(body):
         m = safe_json(body)
         if not m or "id" not in m: return None, False
         r = m.get("result")
-        return json.dumps(m["id"]), bool(m.get("error")) or (isinstance(r, dict) and bool(r.get("isError")))
+        return _id_key(m["id"]), bool(m.get("error")) or (isinstance(r, dict) and bool(r.get("isError")))
     head, tail = body[:4096], body[-4096:]
     mi = _ID_RE.search(head) or _ID_RE.search(tail)
     if not mi: return None, False
@@ -220,7 +260,7 @@ def gate(calls, aborted, mode):
 _ACTING_TOOLS = frozenset(("click", "type", "paste", "hotkey", "scroll", "drag", "swipe", "press", "set_value", "perform_action", "menu", "dialog", "app", "window"))
 class Observer:
     """Asks the native engine (or shared broker) what the screen shows, so the reply to an action already answers "what happened?"."""
-    def __init__(self, broker=None): self.broker, self.proc, self.buf, self.tries = broker, None, b"", 0 if os.environ.get("MAC_CONTROL_OBSERVE") == "0" else 3
+    def __init__(self, broker=None): self.broker, self.proc, self.buf, self.tries = broker, None, bytearray(), 0 if os.environ.get("MAC_CONTROL_OBSERVE") == "0" else 3
     def _call(self, name, args, timeout):
         if self.broker is not None:
             bres = self.broker.rpc("tools/call", {"name": name, "arguments": args}, timeout=timeout)
@@ -228,14 +268,16 @@ class Observer:
                 return json.loads(bres["content"][-1]["text"])
         if self.proc is None:
             self.proc = subprocess.Popen([os.path.join(SCRIPT_DIR, "run-native-mcp.sh")], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
-        self.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}).encode() + b"\n")
-        deadline = time.monotonic() + timeout
-        while b"\n" not in self.buf:
+        self.proc.stdin.write(_JSON_ENCODE({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": name, "arguments": args}}).encode() + b"\n")
+        deadline, scan = time.monotonic() + timeout, 0
+        while (nl := self.buf.find(b"\n", scan)) < 0:
+            scan = len(self.buf)
             if not select.select([self.proc.stdout], [], [], max(0, deadline - time.monotonic()))[0]: raise TimeoutError
             chunk = os.read(self.proc.stdout.fileno(), 1 << 20)
             if not chunk: raise EOFError
             self.buf += chunk
-        line, self.buf = self.buf.split(b"\n", 1)
+        line = bytes(memoryview(self.buf)[:nl])
+        del self.buf[:nl + 1]
         return json.loads(json.loads(line)["result"]["content"][-1]["text"])
     def look(self, tool, args):
         """A short text for the reply, or None; never raises, and gives up after three failures."""
@@ -247,7 +289,7 @@ class Observer:
                 res = self._call("capture", {**where, "ocr_only": True}, 4)
                 lines = [f"{e['text']} @{e['cx']},{e['cy']}" for e in res.get("ocrElements", [])]
             else: res = self._call("observe_front", {}, 4); lines = res.get("screenText", [])
-        except Exception: self.stop(); self.buf = b""; self.tries -= 1; return None
+        except Exception: self.stop(); self.buf.clear(); self.tries -= 1; return None
         if not lines: return None
         head = "Text in this image" if tool == "image" else f"Screen after this action (frontmost app: {res.get('app', '')})"
         return head + ", as label @x,y in screen points. Continue from it; take or open a screenshot only for icons or layout:\n" + "\n".join(lines)
@@ -267,7 +309,7 @@ def main():
     if len(sys.argv) < 2: sys.stderr.write("Usage: peekaboo-mcp-proxy.py <peekaboo-bin> [args...]\n"); sys.exit(2)
     proc = subprocess.Popen([sys.argv[1], "mcp", "serve", *sys.argv[2:]], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr, bufsize=0)
     broker = BrokerClient(role="peekaboo"); obs_broker = BrokerClient(role="peekaboo-obs"); _ACTIVE_BROKER = broker
-    observer = Observer(broker=obs_broker); pending, p_lock, out_lock, stop_ev, hud_q, hud_cv = {}, threading.Lock(), threading.Lock(), threading.Event(), [], threading.Condition()
+    observer = Observer(broker=obs_broker); pending, p_lock, out_lock, stop_ev, hud_q, hud_cv = {}, threading.Lock(), threading.Lock(), threading.Event(), deque(maxlen=32), threading.Condition()
     fg_cv, fg_state = threading.Condition(), {"inflight": 0}
     def release_fg_box(fg_box):
         if fg_box is None: return
@@ -288,14 +330,13 @@ def main():
             with hud_cv:
                 while not hud_q and not stop_ev.is_set(): hud_cv.wait(timeout=1.0)
                 if not hud_q and stop_ev.is_set(): return
-                ev, st = hud_q.pop(0)
+                ev, st = hud_q.popleft()
             try:
                 if hud is not None: hud.send_raw_event(ev, start_if_needed=st, block_on_start=False)
             except Exception: pass
     def enqueue_hud(ev, start=True):
         if hud is None or not hud.is_enabled(): return
         with hud_cv:
-            if len(hud_q) >= 32: hud_q.pop(0)
             hud_q.append((ev, start)); hud_cv.notify()
     def write_client(raw):
         with out_lock: sys.stdout.buffer.write(raw); sys.stdout.buffer.flush()
@@ -312,7 +353,7 @@ def main():
                 if verdict == "guide" and hud is not None:
                     pt = next(filter(None, (hud.parse_coords(args.get(k)) for k in ("coords", "to", "coordinates", "from_coords"))), None)
                     enqueue_hud({"event": "annotate", "x": pt[0] - 26, "y": pt[1] - 26, "w": 52, "h": 52, "style": "circle", "title": f"👉 {tool}", "duration": 5.0} if pt else {"event": "action", "action": "guide", "title": f"👉 引导：{tool}", "detail": str(args.get("app") or args.get("query") or ""), "status": "active"}, True)
-            if c.get("id") is not None: out.append({"jsonrpc": "2.0", "id": c["id"], "result": {"content": [{"type": "text", "text": json.dumps(res, ensure_ascii=False)}], "isError": not res.get("ok", False)}})
+            if c.get("id") is not None: out.append({"jsonrpc": "2.0", "id": c["id"], "result": {"content": [{"type": "text", "text": _JSON_ENCODE(res)}], "isError": not res.get("ok", False)}})
         if out: write_client(_encode_response(out if batch else out[0], use_cl))
     def blocked(raw, body):
         """True when the message was answered here and must not reach Peekaboo."""
@@ -325,7 +366,7 @@ def main():
         if mutating:  # acts on the desktop
             _yield_if_user_active(enqueue_hud); _LAST_AGENT_INPUT_TS = time.monotonic(); v = verdict()  # Esc-Esc may arrive while yielding
         use_cl = raw[:1] in (b"C", b"c")
-        if v != "forward": refuse(calls or [], v, body.lstrip()[:1] == b"[", use_cl); return True
+        if v != "forward": refuse(calls or [], v, _is_json_array(body), use_cl); return True
         fg_token, fg_reserved = None, False
         if mutating:
             # Wait locally until any earlier mutating call in this proxy finishes & releases its broker token
@@ -339,7 +380,7 @@ def main():
                 if isinstance(fg_res, dict):
                     if not fg_res.get("ok"):
                         with fg_cv: fg_state["inflight"] = max(0, fg_state["inflight"] - 1); fg_cv.notify_all()
-                        refuse(calls or [], "broker_blocked", body.lstrip()[:1] == b"[", use_cl, custom_err=fg_res); return True
+                        refuse(calls or [], "broker_blocked", _is_json_array(body), use_cl, custom_err=fg_res); return True
                     fg_token = fg_res.get("token")
             except Exception:
                 with fg_cv: fg_state["inflight"] = max(0, fg_state["inflight"] - 1); fg_cv.notify_all()
@@ -352,9 +393,11 @@ def main():
                 if c.get("id") is not None:
                     with p_lock:
                         if fg_box is not None: fg_box[1] += 1
-                        pending[json.dumps(c["id"])] = (tool, args, fg_box)
+                        pending[_id_key(c["id"])] = (tool, args, fg_box)
                     tracked += 1
-                if hud is not None: hud.mark_gui_activity(); enqueue_hud(hud.format_peekaboo_event(tool, args), True)
+                if hud is not None:
+                    hud.mark_gui_activity()
+                    if hud.is_enabled(): enqueue_hud(hud.format_peekaboo_event(tool, args), True)
         except Exception: pass  # telemetry only: the call itself is already allowed
         if fg_reserved and tracked == 0:
             if fg_token: broker.fg_release(fg_token)
@@ -385,14 +428,14 @@ def main():
         """Returns a framed reply with an observation, or None to pass it on unchanged."""
         with p_lock:
             if not pending: return None
-        if body.lstrip()[:1] == b"[":
+        if _is_json_array(body):
             try: items = json.loads(body)
             except Exception: return None
             if not isinstance(items, list): return None
             modified = False
             for item in items:
                 if not isinstance(item, dict) or "id" not in item: continue
-                rid = json.dumps(item["id"]); r = item.get("result")
+                rid = _id_key(item["id"]); r = item.get("result")
                 is_err = bool(item.get("error")) or (isinstance(r, dict) and bool(r.get("isError")))
                 if _finish_one(rid, is_err, msg_obj=item) is not None: modified = True
             return _encode_response(items, use_content_length) if modified else None

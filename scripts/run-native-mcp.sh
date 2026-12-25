@@ -38,11 +38,14 @@ fi
 TMP_BIN=""
 cleanup_lock() { [ -n "$TMP_BIN" ] && rm -f "$TMP_BIN" 2>/dev/null || true; rm -rf "$LOCK_DIR" 2>/dev/null || true; }
 
-if [ ! -x "$BIN_PATH" ] || [ "$(cat "$HASH_FILE" 2>/dev/null || true)" != "$SRC_HASH" ]; then
+BUILT_HASH=""
+[ -r "$HASH_FILE" ] && read -r BUILT_HASH < "$HASH_FILE" 2>/dev/null || true
+if [ ! -x "$BIN_PATH" ] || [ "$BUILT_HASH" != "$SRC_HASH" ]; then
   command -v swiftc >/dev/null 2>&1 || { echo "[mac-control-native] swiftc not found (install Xcode CLI tools)." >&2; exit 127; }
   WAITED=0
   while ! mkdir "$LOCK_DIR" 2>/dev/null; do
-    LPID="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    LPID=""
+    [ -r "$LOCK_DIR/pid" ] && read -r LPID < "$LOCK_DIR/pid" 2>/dev/null || true
     if [ -n "$LPID" ] && ! kill -0 "$LPID" 2>/dev/null; then rm -rf "$LOCK_DIR" 2>/dev/null || true; continue; fi
     LOCK_MTIME="$(stat -f %m "$LOCK_DIR" 2>/dev/null || echo 0)"
     [ $(( $(date +%s) - LOCK_MTIME )) -gt 120 ] && { rm -rf "$LOCK_DIR" 2>/dev/null || true; continue; }
@@ -51,7 +54,9 @@ if [ ! -x "$BIN_PATH" ] || [ "$(cat "$HASH_FILE" 2>/dev/null || true)" != "$SRC_
   done
   printf '%s\n' "$$" > "$LOCK_DIR/pid" 2>/dev/null || true
   trap cleanup_lock EXIT INT TERM
-  if [ ! -x "$BIN_PATH" ] || [ "$(cat "$HASH_FILE" 2>/dev/null || true)" != "$SRC_HASH" ]; then
+  BUILT_HASH=""
+  [ -r "$HASH_FILE" ] && read -r BUILT_HASH < "$HASH_FILE" 2>/dev/null || true
+  if [ ! -x "$BIN_PATH" ] || [ "$BUILT_HASH" != "$SRC_HASH" ]; then
     TMP_BIN="$BIN_PATH.tmp.$$"
     CLANG_MODULE_CACHE_PATH="${CLANG_MODULE_CACHE_PATH:-$CACHE_DIR/clang-module-cache}" swiftc -O "$SRC" -o "$TMP_BIN" \
       -framework Foundation -framework AppKit -framework Carbon -framework CoreGraphics -framework ApplicationServices \

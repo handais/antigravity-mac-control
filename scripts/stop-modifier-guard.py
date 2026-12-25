@@ -1,17 +1,22 @@
 #!/usr/bin/env python3
 """Antigravity Stop hook: release stuck macOS modifier keys only when GUI automation occurred."""
-import importlib.util, json, os, socket, stat, sys, time
+import json, os, socket, stat, sys, time
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 _SESSION_END_FULL = b'{"event":"session_end","title":"\xe2\x9c\x93 \xe6\x93\x8d\xe6\x8e\xa7\xe5\xae\x8c\xe6\x88\x90","status":"done"}'
 _SESSION_END_QUIET = b'{"event":"session_end","title":"\xe2\x9c\x93 \xe6\x93\x8d\xe6\x8e\xa7\xe5\xae\x8c\xe6\x88\x90","status":"done","quiet":true}'
-def _consume_gui_activity_fast(max_age_sec=600.0):
-    cdir = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "antigravity-mac-control")
+def _peek_gui_activity_fast(cdir, max_age_sec=600.0):
     path = os.path.join(cdir, "last-gui-activity")
     try: st = os.stat(path)
-    except OSError: return False, cdir
+    except OSError: return "missing", path
+    age = time.time() - st.st_mtime
+    return ("fresh" if 0.0 <= age <= float(max_age_sec) else "stale"), path
+def _consume_gui_activity_fast(max_age_sec=600.0):
+    cdir = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "antigravity-mac-control")
+    status, path = _peek_gui_activity_fast(cdir, max_age_sec=max_age_sec)
+    if status == "missing": return False, cdir
     try: os.unlink(path)
     except OSError: pass
-    return (0.0 <= (time.time() - st.st_mtime) <= float(max_age_sec)), cdir
+    return status == "fresh", cdir
 def _fnv1a_hex(s):
     h = 14695981039346656037
     for b in s.encode("utf-8"): h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
@@ -36,12 +41,14 @@ def _other_agents_busy(cdir):
     try:
         s.settimeout(0.15); s.connect(sock_path)
         s.sendall(b'{"jsonrpc":"2.0","id":1,"method":"broker/status","params":{}}\n')
-        buf = b""
-        while b"\n" not in buf and len(buf) < 65536:
+        buf, scan = bytearray(), 0
+        while (nl := buf.find(b"\n", scan)) < 0 and len(buf) < 65536:
+            scan = len(buf)
             chunk = s.recv(4096)
             if not chunk: break
             buf += chunk
-        res = json.loads(buf.split(b"\n", 1)[0]).get("result") or {}
+        line = bytes(memoryview(buf)[:nl]) if nl >= 0 else bytes(buf)
+        res = json.loads(line).get("result") or {}
         return bool(res.get("activeMutatingOps", 0) > 0 or res.get("activeForeground") or res.get("activeLeases", 0) > 0)
     except Exception: return False
     finally: s.close()
@@ -68,9 +75,13 @@ def main():
         if p.get("continuationActive") is True or p.get("continuation_active") is True or p.get("fullyIdle") is False or p.get("fully_idle") is False: return
         if sys.platform == "darwin":
             cdir = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "antigravity-mac-control")
+            status, marker = _peek_gui_activity_fast(cdir)
+            if status == "missing": return
             if _other_agents_busy(cdir): return
-            active, cdir = _consume_gui_activity_fast()
-            if not active: return
+            try: os.unlink(marker)
+            except OSError: pass
+            if status != "fresh": return
+            import importlib.util
             spec = importlib.util.spec_from_file_location("reset_modifiers", os.path.join(SCRIPT_DIR, "reset-modifiers.py"))
             if spec and spec.loader:
                 mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
