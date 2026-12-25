@@ -2211,7 +2211,6 @@ private func runCaptureTool(_ args: [String: Any], ctx: ClientContext, preferWar
         return ([["type": "text", "text": jsonString(["ok": false, "error": "Capture failed on all backends"])]], true)
     }
     let cropOnly = cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: reg, maxWidth: som ? nil : mw)
-    let cropOcr = (wantOcr && !som && ((mw != nil && raw.image.width > (mw ?? 0)) || cropOnly.image.width > 1600)) ? cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: reg, maxWidth: 1600) : nil
     let hb = computeDHashAndBlank(cropOnly.image), hash = hb.hash, regTag = cropOnly.regionOrigin.map { "\($0["x"] ?? 0),\($0["y"] ?? 0),\(cropOnly.lw)x\(cropOnly.lh)" } ?? "full"
     let somPid = som ? (winRec?.pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier) : nil
     let maySkip = skipUnc && (!som || ctx.axStore.matches(pid: somPid, windowTitle: winRec?.title))
@@ -2233,9 +2232,17 @@ private func runCaptureTool(_ args: [String: Any], ctx: ClientContext, preferWar
     let oxCap = (winRec.map { Double($0.bounds.origin.x) } ?? (displayInfoForIndex(disp).map { Double($0.bounds.origin.x) } ?? 0)) + Double(cropOnly.regionOrigin?["x"] ?? 0)
     let oyCap = (winRec.map { Double($0.bounds.origin.y) } ?? (displayInfoForIndex(disp).map { Double($0.bounds.origin.y) } ?? 0)) + Double(cropOnly.regionOrigin?["y"] ?? 0)
     if wantOcr {
-        let tOcr = CFAbsoluteTimeGetCurrent(), srcOcr = cropOcr?.image ?? cropOnly.image
+        // Only prepare a separate OCR image after the unchanged-frame early return.
+        // A 1600px output already has the OCR resolution and an exact hash.
+        let ocrWidth = 1600
+        let needsOcrResize = !som && !hb.blank && (cropOnly.image.width > ocrWidth ||
+            (cropOnly.image.width < ocrWidth && mw.map { raw.image.width > $0 } == true))
+        let srcOcr = needsOcrResize
+            ? cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: reg, maxWidth: ocrWidth).image
+            : cropOnly.image
+        let tOcr = CFAbsoluteTimeGetCurrent()
         let useFastOcr = args["ocr_fast"] != nil ? args.bool("ocr_fast") : prefersFastAsciiOcr(pid: winRec?.pid, appName: winRec?.app ?? appN)
-        let preHash: UInt64? = (cropOcr == nil) ? cropExact : nil
+        let preHash = needsOcrResize ? nil : cropExact
         if !wantOcrOnly && !som {
             let grp = DispatchGroup()
             var encOut: Data? = nil
@@ -2693,6 +2700,11 @@ private func writeAll(_ data: Data) { _ = writeAllFd(STDOUT_FILENO, data) }
 @discardableResult
 private func writeMessage(_ obj: [String: Any], style: WireStyle, fd: Int32 = STDOUT_FILENO) -> Bool {
     guard let body = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else { return false }
+    return writeFrame(body, style: style, fd: fd)
+}
+
+@discardableResult
+private func writeFrame(_ body: Data, style: WireStyle, fd: Int32) -> Bool {
     if style == .contentLength { return writeAllFd(fd, Data("Content-Length: \(body.count)\r\n\r\n".utf8)) && writeAllFd(fd, body) }
     return writeAllFd(fd, body) && writeAllFd(fd, Data([10]))
 }
@@ -2970,7 +2982,10 @@ private func runThinClientOrFallback() -> Bool {
                     guard let obj = parseJSONObject(line) else { return }
                     let k = idKey(obj["id"])
                     stateLock.lock(); let st = k.flatMap { inFlight.removeValue(forKey: $0)?.style } ?? lastStyle; stateLock.unlock()
-                    emitStdout(obj, style: st)
+                    // The broker already serialized the response, including any base64 image.
+                    stdoutLock.lock()
+                    defer { stdoutLock.unlock() }
+                    writeFrame(line, style: st, fd: STDOUT_FILENO)
                 }
             }
             var orphaned: [(id: Any, style: WireStyle)] = []
