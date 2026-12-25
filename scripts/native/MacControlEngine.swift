@@ -676,7 +676,7 @@ private func resolveWindowRecord(appName: String?, windowId: Int?, pid: Int32?) 
     if let wid = windowId, let rec = all.first(where: { $0.windowId == wid }) { return rec }
     if let p = pid, p > 0 { return pickMainWindow(all.filter { $0.pid == p }) }
     if let app = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
-        let n = app.lowercased(), m = all.filter { $0.app.lowercased() == n || $0.app.lowercased().contains(n) }
+        let n = app.lowercased(), m = all.filter { $0.app.lowercased().contains(n) }
         if m.isEmpty, let p = resolveRunningPid(appName: app, explicitPid: nil)?.pid { return pickMainWindow(all.filter { $0.pid == p }) }
         return pickMainWindow(m)
     }
@@ -1872,8 +1872,9 @@ private func captureAndOcrTarget(_ args: [String: Any], preferWarm: Bool = false
     guard let raw = captureRawCGImage(windowId: tWid, winRec: winRec, displayIndex: disp, format: "jpeg", scale: 1.0, maxWidth: reg == nil ? ocrMw : nil, allowStatic: preferWarm, preferWarm: preferWarm) else { return nil }
     let crop = cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: reg, maxWidth: ocrMw)
     let hb = computeDHashAndBlank(crop.image)
-    let ox = (winRec.map { Double($0.bounds.origin.x) } ?? (displayInfoForIndex(disp).map { Double($0.bounds.origin.x) } ?? 0)) + Double(crop.regionOrigin?["x"] ?? 0)
-    let oy = (winRec.map { Double($0.bounds.origin.y) } ?? (displayInfoForIndex(disp).map { Double($0.bounds.origin.y) } ?? 0)) + Double(crop.regionOrigin?["y"] ?? 0)
+    let baseOrigin = winRec?.bounds.origin ?? displayInfoForIndex(disp)?.bounds.origin ?? .zero
+    let ox = Double(baseOrigin.x) + Double(crop.regionOrigin?["x"] ?? 0)
+    let oy = Double(baseOrigin.y) + Double(crop.regionOrigin?["y"] ?? 0)
     let tOcr = CFAbsoluteTimeGetCurrent(), maxItems = args.int("ocr_max") ?? 200
     var hits: [OcrHit] = []
     if !hb.blank {
@@ -1937,55 +1938,87 @@ private func renderGrayPixels(_ img: CGImage, width: Int, height: Int) -> [UInt8
     return ok ? buf : nil
 }
 private func matchTemplateGray(haystack h: [UInt8], hw: Int, hh: Int, needle n: [UInt8], nw: Int, nh: Int, minScore: Double = 0.85) -> (score: Double, x: Int, y: Int)? {
-    guard nw >= 4, nh >= 4, hw >= nw, hh >= nh else { return nil }
-    let nCount = Double(nw * nh); var nSum = 0.0, nSq = 0.0
-    for v in n { let d = Double(v); nSum += d; nSq += d * d }
-    let nMean = nSum / nCount, nVar = nSq - nSum * nMean
-    let nUniform = nVar < 1.0
-    func evalAt(_ ox: Int, _ oy: Int, step: Int) -> Double {
-        var hSum = 0.0, hSq = 0.0, dot = 0.0, nSubSum = 0.0, nSubSq = 0.0, cnt = 0.0, sad = 0.0
-        var ty = 0
+    guard nw >= 4, nh >= 4, hw >= nw, hh >= nh, h.count >= hw * hh, n.count >= nw * nh else { return nil }
+    struct NeedleStats { let cnt: Double, nMean: Double, nVar: Double }
+    func precomputeNeedle(_ step: Int) -> NeedleStats {
+        var s = 0, sq = 0, c = 0, ty = 0
         while ty < nh {
-            let hRow = (oy + ty) * hw + ox, nRow = ty * nw; var tx = 0
+            let nRow = ty * nw; var tx = 0
             while tx < nw {
-                let hv = Double(h[hRow + tx]), nv = Double(n[nRow + tx])
-                hSum += hv; hSq += hv * hv; dot += hv * nv; nSubSum += nv; nSubSq += nv * nv; sad += abs(hv - nv); cnt += 1.0
+                let nv = Int(n[nRow + tx])
+                s += nv; sq += nv * nv; c += 1
                 tx += step
             }
             ty += step
         }
-        if cnt <= 0 { return -1.0 }
-        if nUniform { return max(0.0, 1.0 - (sad / cnt) / 255.0) }
-        let nm = nSubSum / cnt, hm = hSum / cnt
-        let nv = nSubSq - nSubSum * nm, hv = hSq - hSum * hm
-        if nv < 1.0 || hv < 1.0 { return max(0.0, 1.0 - (sad / cnt) / 255.0) * 0.5 }
-        let num = dot - cnt * nm * hm
-        return num / sqrt(nv * hv)
+        let cd = Double(c), sd = Double(s), m = cd > 0 ? sd / cd : 0.0
+        return NeedleStats(cnt: cd, nMean: m, nVar: Double(sq) - sd * m)
     }
     let coarseStep = (nw >= 12 && nh >= 12) ? 2 : 1, scanStep = (hw >= 80 && hh >= 80) ? 2 : 1
-    var top: [(score: Double, x: Int, y: Int)] = []
-    let maxX = hw - nw, maxY = hh - nh
-    var oy = 0
-    while oy <= maxY {
-        var ox = 0
-        while ox <= maxX {
-            let sc = evalAt(ox, oy, step: coarseStep)
-            if sc >= max(0.55, minScore - 0.18) {
-                if top.count < 5 { top.append((sc, ox, oy)); top.sort { $0.score > $1.score } }
-                else if sc > top[top.count - 1].score { top[top.count - 1] = (sc, ox, oy); top.sort { $0.score > $1.score } }
-            }
-            ox += scanStep
-        }
-        oy += scanStep
-    }
+    let fineStats = precomputeNeedle(1)
+    let coarseStats = (coarseStep == 1) ? fineStats : precomputeNeedle(coarseStep)
+    let nUniform = fineStats.nVar < 1.0
     var best: (score: Double, x: Int, y: Int)? = nil
-    for cand in top {
-        for dy in -scanStep...scanStep {
-            let y = cand.y + dy; if y < 0 || y > maxY { continue }
-            for dx in -scanStep...scanStep {
-                let x = cand.x + dx; if x < 0 || x > maxX { continue }
-                let sc = evalAt(x, y, step: 1)
-                if best == nil || sc > best!.score { best = (sc, x, y) }
+    h.withUnsafeBufferPointer { hp in
+        n.withUnsafeBufferPointer { np in
+            func evalSad(_ ox: Int, _ oy: Int, step: Int, cnt: Double) -> Double {
+                var sad = 0, ty = 0
+                while ty < nh {
+                    let hRow = (oy + ty) * hw + ox, nRow = ty * nw; var tx = 0
+                    while tx < nw {
+                        let d = Int(hp[hRow + tx]) - Int(np[nRow + tx])
+                        sad += d >= 0 ? d : -d
+                        tx += step
+                    }
+                    ty += step
+                }
+                return max(0.0, 1.0 - (Double(sad) / cnt) / 255.0)
+            }
+            func evalAt(_ ox: Int, _ oy: Int, step: Int, st: NeedleStats) -> Double {
+                if st.cnt <= 0 { return -1.0 }
+                if nUniform { return evalSad(ox, oy, step: step, cnt: st.cnt) }
+                if st.nVar < 1.0 { return evalSad(ox, oy, step: step, cnt: st.cnt) * 0.5 }
+                var hSum = 0, hSq = 0, dot = 0, ty = 0
+                while ty < nh {
+                    let hRow = (oy + ty) * hw + ox, nRow = ty * nw; var tx = 0
+                    while tx < nw {
+                        let hv = Int(hp[hRow + tx]), nv = Int(np[nRow + tx])
+                        hSum += hv; hSq += hv * hv; dot += hv * nv
+                        tx += step
+                    }
+                    ty += step
+                }
+                let hSumD = Double(hSum), hm = hSumD / st.cnt
+                let hvVar = Double(hSq) - hSumD * hm
+                if hvVar < 1.0 { return evalSad(ox, oy, step: step, cnt: st.cnt) * 0.5 }
+                return (Double(dot) - st.cnt * st.nMean * hm) / sqrt(st.nVar * hvVar)
+            }
+            var top: [(score: Double, x: Int, y: Int)] = []
+            let maxX = hw - nw, maxY = hh - nh, coarseMin = max(0.55, minScore - 0.18)
+            var oy = 0
+            while oy <= maxY {
+                var ox = 0
+                while ox <= maxX {
+                    let sc = evalAt(ox, oy, step: coarseStep, st: coarseStats)
+                    if sc >= coarseMin {
+                        if top.count < 5 { top.append((sc, ox, oy)); top.sort { $0.score > $1.score } }
+                        else if sc > top[top.count - 1].score { top[top.count - 1] = (sc, ox, oy); top.sort { $0.score > $1.score } }
+                    }
+                    ox += scanStep
+                }
+                oy += scanStep
+            }
+            var visited = Set<Int>()
+            for cand in top {
+                for dy in -scanStep...scanStep {
+                    let y = cand.y + dy; if y < 0 || y > maxY { continue }
+                    for dx in -scanStep...scanStep {
+                        let x = cand.x + dx; if x < 0 || x > maxX { continue }
+                        if !visited.insert(y * hw + x).inserted { continue }
+                        let sc = evalAt(x, y, step: 1, st: fineStats)
+                        if best == nil || sc > best!.score { best = (sc, x, y) }
+                    }
+                }
             }
         }
     }
@@ -2044,8 +2077,9 @@ private func runClickTemplateStep(_ args: [String: Any], ctx: ClientContext) -> 
     guard let hit = matchTemplateGray(haystack: hGray, hw: crop.lw, hh: crop.lh, needle: nGray, nw: nw, nh: nh, minScore: minScore) else {
         return (false, ["ok": false, "matched": false, "template": tplSpec, "matchMs": msSince(tMatch)], "Template '\(tplSpec)' not found (min_score=\(minScore))")
     }
-    let ox = (winRec.map { Double($0.bounds.origin.x) } ?? (displayInfoForIndex(disp).map { Double($0.bounds.origin.x) } ?? 0)) + Double(crop.regionOrigin?["x"] ?? 0)
-    let oy = (winRec.map { Double($0.bounds.origin.y) } ?? (displayInfoForIndex(disp).map { Double($0.bounds.origin.y) } ?? 0)) + Double(crop.regionOrigin?["y"] ?? 0)
+    let baseOrigin = winRec?.bounds.origin ?? displayInfoForIndex(disp)?.bounds.origin ?? .zero
+    let ox = Double(baseOrigin.x) + Double(crop.regionOrigin?["x"] ?? 0)
+    let oy = Double(baseOrigin.y) + Double(crop.regionOrigin?["y"] ?? 0)
     let fx = Int(round(ox)) + hit.x, fy = Int(round(oy)) + hit.y, cx = fx + nw / 2, cy = fy + nh / 2
     let act = args.low("action", "click"), safeAct = (act == "double_click" || act == "right_click") ? act : "click"
     var bgArgs: [String: Any] = ["action": safeAct, "x": Double(cx), "y": Double(cy), "coord_space": "screen"]
@@ -2229,8 +2263,9 @@ private func runCaptureTool(_ args: [String: Any], ctx: ClientContext, preferWar
     }
     var finalImg = cropOnly.image
     var preEncoded: Data? = nil
-    let oxCap = (winRec.map { Double($0.bounds.origin.x) } ?? (displayInfoForIndex(disp).map { Double($0.bounds.origin.x) } ?? 0)) + Double(cropOnly.regionOrigin?["x"] ?? 0)
-    let oyCap = (winRec.map { Double($0.bounds.origin.y) } ?? (displayInfoForIndex(disp).map { Double($0.bounds.origin.y) } ?? 0)) + Double(cropOnly.regionOrigin?["y"] ?? 0)
+    let baseOrigin: CGPoint = (wantOcr || som) ? (winRec?.bounds.origin ?? displayInfoForIndex(disp)?.bounds.origin ?? .zero) : .zero
+    let oxCap = Double(baseOrigin.x) + Double(cropOnly.regionOrigin?["x"] ?? 0)
+    let oyCap = Double(baseOrigin.y) + Double(cropOnly.regionOrigin?["y"] ?? 0)
     if wantOcr {
         // Only prepare a separate OCR image after the unchanged-frame early return.
         // A 1600px output already has the OCR resolution and an exact hash.
@@ -2263,9 +2298,7 @@ private func runCaptureTool(_ args: [String: Any], ctx: ClientContext, preferWar
         if let pid = somPid, pid > 0 {
             let (axNodes, axMap, _) = collectAxTree(pid: pid, windowTitle: winRec?.title, query: nil, maxDepth: 6, maxNodes: somMax, interactiveOnly: true, includeActions: false)
             ctx.axStore.replaceSnapshot(axMap, pid: pid, windowTitle: winRec?.title)
-            let ox = winRec.map { Double($0.bounds.origin.x) } ?? (displayInfoForIndex(disp).map { Double($0.bounds.origin.x) } ?? 0)
-            let oy = winRec.map { Double($0.bounds.origin.y) } ?? (displayInfoForIndex(disp).map { Double($0.bounds.origin.y) } ?? 0)
-            let proc = cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: reg, maxWidth: mw, somNodes: axNodes, capOriginX: ox, capOriginY: oy)
+            let proc = cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: reg, maxWidth: mw, somNodes: axNodes, capOriginX: Double(baseOrigin.x), capOriginY: Double(baseOrigin.y))
             finalImg = proc.image; meta["somCount"] = proc.drawn.count; meta["somElements"] = proc.drawn
         } else { meta["somCount"] = 0; meta["somElements"] = [] }
     }
@@ -2926,6 +2959,51 @@ private func idKey(_ idVal: Any?) -> String? {
     return nil
 }
 
+private let gIdKeyPat = Data([34, 105, 100, 34]) // "id"
+private func fastExtractReplyIdKey(_ data: Data) -> String? {
+    guard data.count > 8192, data.startIndex == 0, data.first == 123, data.last == 125 else { return nil }
+    func scanRange(_ range: Range<Int>) -> String? {
+        var pos = range.lowerBound
+        while pos < range.upperBound, let hit = data.range(of: gIdKeyPat, in: pos..<range.upperBound) {
+            pos = hit.upperBound
+            var prev = hit.lowerBound - 1
+            while prev >= range.lowerBound && (data[prev] == 32 || data[prev] == 9 || data[prev] == 10 || data[prev] == 13) { prev -= 1 }
+            guard prev >= range.lowerBound && (data[prev] == 123 || data[prev] == 44) else { continue }
+            var i = hit.upperBound
+            while i < range.upperBound && (data[i] == 32 || data[i] == 9 || data[i] == 10 || data[i] == 13) { i += 1 }
+            guard i < range.upperBound && data[i] == 58 else { continue }
+            i += 1
+            while i < range.upperBound && (data[i] == 32 || data[i] == 9 || data[i] == 10 || data[i] == 13) { i += 1 }
+            guard i < range.upperBound else { return nil }
+            if data[i] == 34 {
+                let start = i + 1
+                var j = start
+                while j < range.upperBound && data[j] != 34 {
+                    if data[j] == 92 { return nil }
+                    j += 1
+                }
+                guard j < range.upperBound, let s = String(data: data[start..<j], encoding: .utf8) else { return nil }
+                return "s:\(s)"
+            } else if data[i] == 45 || (data[i] >= 48 && data[i] <= 57) {
+                let start = i
+                if data[i] == 45 { i += 1 }
+                let digStart = i
+                while i < range.upperBound && data[i] >= 48 && data[i] <= 57 { i += 1 }
+                guard i > digStart, i < range.upperBound else { return nil }
+                let term = data[i]
+                if term == 44 || term == 125 || term == 32 || term == 9 || term == 10 || term == 13 {
+                    guard let numStr = String(data: data[start..<i], encoding: .utf8) else { return nil }
+                    return "n:\(numStr)"
+                }
+                return nil
+            }
+            return nil
+        }
+        return nil
+    }
+    return scanRange(0..<min(4096, data.count)) ?? scanRange(max(0, data.count - 4096)..<data.count)
+}
+
 private func performBrokerHello(fd: Int32, reader: SocketLineReader, clientId: String) -> [String: Any]? {
     let hello: [String: Any] = ["jsonrpc": "2.0", "id": "_hello", "method": "broker/hello", "params": [
         "clientId": clientId, "pid": Int(getpid()), "binSig": gBinarySignature, "env": ClientContext.processEnvDict()
@@ -2979,8 +3057,13 @@ private func runThinClientOrFallback() -> Bool {
         DispatchQueue.global(qos: .userInteractive).async {
             while let line = reader.readLineData() {
                 autoreleasepool {
-                    guard let obj = parseJSONObject(line) else { return }
-                    let k = idKey(obj["id"])
+                    let k: String?
+                    if let fastK = fastExtractReplyIdKey(line) {
+                        k = fastK
+                    } else {
+                        guard let obj = parseJSONObject(line) else { return }
+                        k = idKey(obj["id"])
+                    }
                     stateLock.lock(); let st = k.flatMap { inFlight.removeValue(forKey: $0)?.style } ?? lastStyle; stateLock.unlock()
                     // The broker already serialized the response, including any base64 image.
                     stdoutLock.lock()

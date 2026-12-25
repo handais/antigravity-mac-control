@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Native macOS HUD client, incremental Swift builder, redactor, and CLI for mac-control."""
-import argparse, contextlib, ctypes, fcntl, hashlib, json, os, re, shutil, signal, socket, subprocess, sys, threading, time
+import json, os, re, socket, sys, threading, time
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SWIFT_SRC = os.path.join(SCRIPT_DIR, "hud", "MacControlHUD.swift")
 get_cache_dir = lambda: os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "antigravity-mac-control")
@@ -24,22 +24,29 @@ CACHE_DIR, CONFIG_FILE = get_cache_dir(), get_config_file()
 SOCK_DIR = _resolve_socket_dir(CACHE_DIR)
 SOCKET_PATH = os.path.join(SOCK_DIR, "hud.sock")
 PID_PATH, LOCK_PATH, DAEMON_LOCK_PATH, ACTIVITY_PATH = (os.path.join(CACHE_DIR, n) for n in ("hud.pid", "hud-build.lock", "hud-daemon.lock", "last-gui-activity"))
-_CFG_CACHE = _HASH_CACHE = _DGRAM_SOCK = _DGRAM_TARGET = None
+_CFG_CACHE = _HASH_CACHE = _DGRAM_SOCK = _DGRAM_TARGET = _LIBPROC = None
+_ACTIVITY_CACHE, _ENSURED_DIRS = (None, 0.0), set()
 _SOCK_LOCK = threading.Lock()
+_JSON_ENCODE = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
 # key -> (environment override, default, allowed values)
 _CHOICES = {"mode": ("MAC_CONTROL_HUD_MODE", "full", ("full", "quiet")), "execMode": ("MAC_CONTROL_MODE", "drive", ("guide", "dry_run", "background", "drive")), "actionSpeed": ("MAC_CONTROL_ACTION_SPEED", "balanced", ("slow", "balanced", "fast"))}
 _COORD_RE = re.compile(r"^\s*(-?\d+(?:\.\d+)?)\s*,\s*(-?\d+(?:\.\d+)?)\s*$")
 _KEY_SPLIT_RE, _HUD_BIN_RE = re.compile(r"[,+]"), re.compile(r"^mac-control-hud-[0-9a-f]{12}$")
 _KEYCAP_MAP = {"cmd": "⌘", "command": "⌘", "shift": "⇧", "alt": "⌥", "option": "⌥", "opt": "⌥", "ctrl": "⌃", "control": "⌃", "fn": "fn", "return": "⏎", "enter": "⏎", "tab": "⇥", "escape": "⎋", "esc": "⎋", "delete": "⌫", "backspace": "⌫", "space": "␣", "arrow_up": "↑", "arrow_down": "↓", "arrow_left": "←", "arrow_right": "→", "up": "↑", "down": "↓", "left": "←", "right": "→"}
+_SCROLL_DIRS = {"up": "向上", "down": "向下", "left": "向左", "right": "向右"}
 _APP_VERBS = {"launch": "启动应用", "quit": "退出应用", "relaunch": "重启应用", "focus": "聚焦应用", "hide": "隐藏应用", "unhide": "显示应用", "switch": "切换应用", "list": "列出应用"}
 _WIN_VERBS = {"focus": "聚焦窗口", "move": "移动窗口", "resize": "调整窗口大小", "set-bounds": "调整窗口区域", "maximize": "最大化窗口", "minimize": "最小化窗口", "close": "关闭窗口"}
 _SPECIAL_TITLES = {"menu": "操作菜单栏", "dock": "操作 Dock", "dialog": "处理弹窗", "space": "切换桌面空间", "perform_action": "执行控件动作"}
 _norm = lambda v: str(v or "").strip().lower()
-@contextlib.contextmanager
-def _locked(path):
-    _ensure_private_dir(os.path.dirname(path))
-    with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT, 0o600), "w") as lf:
-        fcntl.flock(lf, fcntl.LOCK_EX); yield
+class _locked:
+    def __init__(self, path): self.path, self.lf = path, None
+    def __enter__(self):
+        import fcntl
+        _ensure_private_dir(os.path.dirname(self.path))
+        self.lf = os.fdopen(os.open(self.path, os.O_WRONLY | os.O_CREAT, 0o600), "w")
+        fcntl.flock(self.lf, fcntl.LOCK_EX); return self
+    def __exit__(self, *_):
+        if self.lf is not None: self.lf.close(); self.lf = None
 def _read_config():
     try:
         with open(CONFIG_FILE, "r", encoding="utf-8") as f: d = json.load(f)
@@ -74,18 +81,32 @@ def set_config(**updates):
         with open(tmp, "w", encoding="utf-8") as f: json.dump(data, f, indent=2); f.write("\n")
         os.chmod(tmp, 0o600); os.replace(tmp, CONFIG_FILE); _CFG_CACHE = None
 def mark_gui_activity():
+    global _ACTIVITY_CACHE
+    path = ACTIVITY_PATH
+    now = time.monotonic()
+    if _ACTIVITY_CACHE[0] == path and now - _ACTIVITY_CACHE[1] < 0.8 and os.path.exists(path):
+        return
     try:
-        _ensure_private_dir(os.path.dirname(ACTIVITY_PATH))
-        fd = os.open(ACTIVITY_PATH, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try: os.write(fd, f"{time.time():.3f}\n".encode("ascii"))
+        d = os.path.dirname(path)
+        if d not in _ENSURED_DIRS:
+            _ensure_private_dir(d); _ENSURED_DIRS.add(d)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        except FileNotFoundError:
+            _ensure_private_dir(d); _ENSURED_DIRS.add(d)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.write(fd, f"{time.time():.3f}\n".encode("ascii"))
+            try: os.fchmod(fd, 0o600)
+            except OSError: pass
         finally: os.close(fd)
-        try: os.chmod(ACTIVITY_PATH, 0o600)
-        except OSError: pass
+        _ACTIVITY_CACHE = (path, now)
     except OSError: pass
 def source_hash():
     global _HASH_CACHE
     st = os.stat(SWIFT_SRC); key = (SWIFT_SRC, st.st_mtime_ns, st.st_size)
     if _HASH_CACHE and _HASH_CACHE[:3] == key: return _HASH_CACHE[3]
+    import hashlib
     with open(SWIFT_SRC, "rb") as f: digest = hashlib.sha256(f.read()).hexdigest()[:12]
     _HASH_CACHE = (*key, digest); return digest
 expected_binary_path = lambda: os.path.join(CACHE_DIR, f"mac-control-hud-{source_hash()}")
@@ -94,6 +115,7 @@ def ensure_binary(force_rebuild=False):
     if not os.path.isfile(SWIFT_SRC): raise FileNotFoundError(f"Missing Swift source: {SWIFT_SRC}")
     _ensure_private_dir(CACHE_DIR); target = expected_binary_path()
     if not force_rebuild and os.path.isfile(target) and os.access(target, os.X_OK): return target
+    import shutil, subprocess
     swiftc = shutil.which("swiftc")
     if not swiftc: raise RuntimeError("swiftc not found")
     with _locked(LOCK_PATH):
@@ -113,7 +135,14 @@ def ensure_binary(force_rebuild=False):
         return target
 def _is_hud_process(pid):
     """A PID file outlives crashes and reboots, so the number alone may belong to any process."""
-    try: buf = ctypes.create_string_buffer(4096); n = ctypes.CDLL("/usr/lib/libproc.dylib").proc_pidpath(pid, buf, 4096)
+    global _LIBPROC
+    try:
+        import ctypes
+        if _LIBPROC is None:
+            lib = ctypes.CDLL("/usr/lib/libproc.dylib")
+            lib.proc_pidpath.restype, lib.proc_pidpath.argtypes = ctypes.c_int, [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
+            _LIBPROC = lib
+        buf = ctypes.create_string_buffer(4096); n = _LIBPROC.proc_pidpath(pid, buf, 4096)
     except OSError: return False
     return n > 0 and os.path.basename(buf.value).startswith(b"mac-control-hud-")
 def read_pid():
@@ -124,6 +153,7 @@ def read_pid():
     except Exception: return None
 is_daemon_running = lambda: bool(read_pid() and os.path.exists(SOCKET_PATH))
 def _start_daemon():
+    import subprocess
     _ensure_private_dir(os.path.dirname(SOCKET_PATH))
     with _locked(DAEMON_LOCK_PATH):
         if is_daemon_running(): return True
@@ -136,6 +166,7 @@ def _start_daemon():
         return bool(os.path.exists(SOCKET_PATH) and read_pid() == proc.pid)
 def _spawn_daemon_async():
     try:
+        import fcntl, subprocess
         _ensure_private_dir(CACHE_DIR); fd = os.open(DAEMON_LOCK_PATH, os.O_WRONLY | os.O_CREAT, 0o600)
         try: fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError: os.close(fd); return False
@@ -147,15 +178,23 @@ def _spawn_daemon_async():
     except Exception: return False
 def _encode_payload(payload):
     clean = {k: (v[:180] if isinstance(v, str) else ([str(x)[:16] for x in v[:8]] if isinstance(v, list) else v)) for k, v in payload.items() if v is not None}
-    enc = lambda d: json.dumps(d, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
-    raw = enc(clean)
+    raw = _JSON_ENCODE(clean).encode("utf-8", "replace")
+    if len(raw) <= 1400: return raw
     for dk in ("detail", "toast", "keycaps"):
-        if len(raw) <= 1400: return raw
-        clean.pop(dk, None); raw = enc(clean)
-    if len(raw) > 1400 and isinstance(clean.get("title"), str):
+        if dk in clean:
+            del clean[dk]; raw = _JSON_ENCODE(clean).encode("utf-8", "replace")
+            if len(raw) <= 1400: return raw
+    if isinstance(clean.get("title"), str):
         t = clean["title"]
-        while len(raw) > 1400 and t: t = t[: max(0, len(t) - max(1, len(t) // 4))]; clean["title"] = t; raw = enc(clean)
-    return raw if len(raw) <= 1400 else enc({k: v[:64] for k, v in clean.items() if k in ("event", "action", "status") and isinstance(v, str)})
+        lo, hi, best = 0, len(t), None
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            clean["title"] = t[:mid]
+            cand = _JSON_ENCODE(clean).encode("utf-8", "replace")
+            if len(cand) <= 1400: best = cand; lo = mid + 1
+            else: hi = mid - 1
+        if best is not None: return best
+    return _JSON_ENCODE({k: v[:64] for k, v in clean.items() if k in ("event", "action", "status") and isinstance(v, str)}).encode("utf-8", "replace")
 def _sendto_socket(raw_bytes):
     global _DGRAM_SOCK, _DGRAM_TARGET
     with _SOCK_LOCK:
@@ -189,6 +228,7 @@ def send_raw_event(payload, start_if_needed=True, block_on_start=True):
         try: return bool(_start_daemon() and _sendto_socket(raw))
         except Exception: return False
 def stop_daemon():
+    import signal
     pid = read_pid()
     if os.path.exists(SOCKET_PATH):
         try: _sendto_socket(_encode_payload({"event": "shutdown"})); time.sleep(0.08)
@@ -225,7 +265,7 @@ def format_peekaboo_event(tool_name, arguments):
         s, e = parse_coords(a.get("from_coords") or a.get("from")), parse_coords(a.get("to_coords") or a.get("to"))
         return {"event": "action", "action": n, "title": f"✋ {'拖拽' if n == 'drag' else '滑动'}", "detail": f"({int(round(s[0]))},{int(round(s[1]))}) → ({int(round(e[0]))},{int(round(e[1]))})" if s and e else None, "status": "active", **({"x": s[0], "y": s[1], "x2": e[0], "y2": e[1]} if s and e else {})}
     if n == "scroll":
-        d = {"up": "向上", "down": "向下", "left": "向左", "right": "向右"}.get(str(a.get("direction", "")).lower(), "页面")
+        d = _SCROLL_DIRS.get(str(a.get("direction", "")).lower(), "页面")
         amt = 3 if a.get("amount") is None or isinstance(a.get("amount"), bool) else a["amount"]
         return {"event": "action", "action": "scroll", "title": f"↕️ {d}滚动", "detail": f"×{amt}", "toast": f"↕️ {d}滚动 ×{amt}", "status": "active"}
     if n == "hotkey":
@@ -258,10 +298,12 @@ def run_demo():
     time.sleep(1.7); print(json.dumps({"ok": True, "demo": "completed"}, ensure_ascii=False)); return 0
 get_settings = lambda: {"enabled": is_enabled(), **{k: get_setting(k) for k in _CHOICES}, "configPath": CONFIG_FILE}
 def get_status():
+    import shutil
     bp, pid, sock = (expected_binary_path() if sys.platform == "darwin" else None), read_pid(), os.path.exists(SOCKET_PATH)
     return {"ok": True, "platform": sys.platform, **get_settings(), "swiftc": shutil.which("swiftc") if sys.platform == "darwin" else None, "binaryPath": bp, "binaryBuilt": bool(bp and os.path.isfile(bp) and os.access(bp, os.X_OK)), "running": bool(pid and sock), "staleSocket": bool(sock and not pid), "pid": pid, "socketPath": SOCKET_PATH}
 
 def main():
+    import argparse
     p = argparse.ArgumentParser(description="mac-control native HUD controller")
     sub = p.add_subparsers(dest="cmd", required=True)
     sub.add_parser("build").add_argument("--force", action="store_true")

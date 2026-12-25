@@ -38,16 +38,20 @@ private enum VisualCache {
     static let rimDone = [NSColor.hudEmerald, .hex(0x10B981), .hex(0x6EE7B7), .hudEmerald].map { $0.cgColor }
     static let rimWarn = [NSColor.hudAmber, .hex(0xF59E0B), .hex(0xFDE68A), .hudAmber].map { $0.cgColor }
     static let rimFlash = [NSColor.white.withAlphaComponent(0.95), .hudMist, NSColor.white.withAlphaComponent(0.95), .hudSky].map { $0.cgColor }
+    static let dotPath8 = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: 8, height: 8), transform: nil)
+    static let ringPath16 = CGPath(ellipseIn: CGRect(x: 0, y: 0, width: 16, height: 16), transform: nil)
+    static let smoothTiming = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
 }
 private let _actionSymbols: [String: String] = ["click": "cursorarrow.click", "double_click": "cursorarrow.click.2", "right_click": "contextualmenu.and.cursorarrow", "move": "cursorarrow.motionlines", "drag": "hand.draw", "swipe": "hand.draw", "scroll": "arrow.up.and.down", "hotkey": "command", "paste": "doc.on.clipboard", "type": "keyboard", "set_value": "pencil.line", "app": "macwindow", "window": "macwindow", "menu": "slider.horizontal.3", "dock": "slider.horizontal.3", "dialog": "slider.horizontal.3", "space": "slider.horizontal.3", "perform_action": "slider.horizontal.3"]
 private func stripLeadingEmoji(_ raw: String) -> String {
-    var sc = Array(raw.unicodeScalars)
-    while let f = sc.first {
-        let v = f.value
+    let scalars = raw.unicodeScalars
+    var idx = scalars.startIndex
+    while idx < scalars.endIndex {
+        let f = scalars[idx], v = f.value
         if !((v >= 0x1F000 && v <= 0x1FAFF) || (v >= 0x2600 && v <= 0x27BF) || (v >= 0x2300 && v <= 0x23FF) || (v >= 0x2190 && v <= 0x21FF) || v == 0x2713 || v == 0x2714 || v == 0x25B6 || v == 0xFE0E || v == 0xFE0F || v == 0x200D || f == " ") { break }
-        sc.removeFirst()
+        idx = scalars.index(after: idx)
     }
-    let cleaned = String(String.UnicodeScalarView(sc)).trimmingCharacters(in: .whitespacesAndNewlines)
+    let cleaned = String(String.UnicodeScalarView(scalars[idx...])).trimmingCharacters(in: .whitespacesAndNewlines)
     return cleaned.isEmpty ? raw.trimmingCharacters(in: .whitespacesAndNewlines) : cleaned
 }
 private func sfSymbolName(for action: String?, event: String, status: String) -> String {
@@ -156,6 +160,7 @@ final class StatusPillPanel: GlassOverlayPanel {
         (iconBadge, iconView) = makeIconBadge(radius: 11, iconFrame: NSRect(x: 4, y: 4, width: 14, height: 14))
         super.init(initialSize: NSSize(width: 220, height: 38), cornerRadius: 19, level: level, allowCapture: allowCapture)
         pulseDot.cornerRadius = 3; pulseDot.frame = CGRect(x: 0, y: 0, width: 6, height: 6); pulseDot.zPosition = 10
+        sepLabel.sizeToFit()
         [iconBadge, titleLabel, sepLabel, detailLabel].forEach { contentHost.addSubview($0) }; contentHost.layer?.addSublayer(pulseDot)
     }
     func configureLayoutOnly(title: String, detail: String?, action: String?, event: String, status: String, visibleFrame: NSRect) -> NSRect {
@@ -164,7 +169,7 @@ final class StatusPillPanel: GlassOverlayPanel {
         iconBadge.layer?.backgroundColor = acc.withAlphaComponent(0.18).cgColor; iconBadge.layer?.borderColor = acc.withAlphaComponent(0.32).cgColor
         iconView.image = makeSymbolImage(named: sym, pointSize: 12, weight: sym == "checkmark" ? .bold : .semibold); iconView.contentTintColor = acc
         titleLabel.stringValue = stripLeadingEmoji(title); detailLabel.stringValue = cd; pulseDot.backgroundColor = acc.cgColor; pulseDot.opacity = 1
-        titleLabel.sizeToFit(); sepLabel.sizeToFit(); detailLabel.sizeToFit()
+        titleLabel.sizeToFit(); if hasD { detailLabel.sizeToFit() }
         let ts = titleLabel.frame.size, ss = sepLabel.frame.size, ds = hasD ? detailLabel.frame.size : .zero
         let pillW = min(max(67 + ts.width + (hasD ? 12 + ss.width + ds.width : 0), 136), max(240, visibleFrame.width - 48)), avail = max(60, pillW - 67)
         let tw = min(ts.width, avail), dw = hasD ? min(ds.width, max(0, avail - tw - 12 - ss.width)) : 0
@@ -288,11 +293,11 @@ final class FxOverlayView: NSView {
     private func capFx() { while (fxContainer.sublayers?.count ?? 0) >= maxActiveFx { fxContainer.sublayers?.first?.removeFromSuperlayer() } }
     func showPointEffect(at pt: CGPoint, action: String) {
         capFx(); let col = accentColor(for: action, status: "active"), c = CALayer(); c.frame = bounds; fxContainer.addSublayer(c)
-        let sm = CAMediaTimingFunction(controlPoints: 0.16, 1.0, 0.3, 1.0)
-        let d = makeShape(frame: CGRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8), path: CGPath(ellipseIn: CGRect(x: 0, y: 0, width: 8, height: 8), transform: nil), fill: col.withAlphaComponent(0.92).cgColor)
+        let sm = VisualCache.smoothTiming
+        let d = makeShape(frame: CGRect(x: pt.x - 4, y: pt.y - 4, width: 8, height: 8), path: VisualCache.dotPath8, fill: col.withAlphaComponent(0.92).cgColor)
         c.addSublayer(d); d.add(makeAnim("transform.scale", from: 0.35, to: 1.25, duration: 0.36, timing: sm, keepFinal: true), forKey: "s"); d.add(makeAnim("opacity", from: 0.95, to: 0.0, duration: 0.42, keepFinal: true), forKey: "f")
         for idx in 0..<(action == "move" ? 1 : 2) {
-            let r = makeShape(frame: CGRect(x: pt.x - 8, y: pt.y - 8, width: 16, height: 16), path: CGPath(ellipseIn: CGRect(x: 0, y: 0, width: 16, height: 16), transform: nil), fill: idx == 0 ? col.withAlphaComponent(0.11).cgColor : nil, stroke: col.withAlphaComponent(idx == 0 ? 0.85 : 0.58).cgColor, lw: idx == 0 ? 1.6 : 1.1)
+            let r = makeShape(frame: CGRect(x: pt.x - 8, y: pt.y - 8, width: 16, height: 16), path: VisualCache.ringPath16, fill: idx == 0 ? col.withAlphaComponent(0.11).cgColor : nil, stroke: col.withAlphaComponent(idx == 0 ? 0.85 : 0.58).cgColor, lw: idx == 0 ? 1.6 : 1.1)
             let t0 = CACurrentMediaTime() + CFTimeInterval(idx) * (action == "double_click" ? 0.13 : 0.10); c.addSublayer(r)
             r.add(makeAnim("transform.scale", from: 0.45, to: CGFloat(action == "move" ? 2.4 : (idx == 0 ? 3.4 : 4.5)), duration: 0.58, beginTime: t0, timing: sm, keepFinal: true), forKey: "s")
             r.add(makeAnim("opacity", from: 0.92, to: 0.0, duration: 0.58, beginTime: t0, keepFinal: true), forKey: "f")
@@ -336,7 +341,7 @@ final class FxOverlayView: NSView {
     }
     func drawStaticSnapshotShowcase(clickAt: CGPoint, dragFrom: CGPoint, dragTo: CGPoint) {
         setActiveRim(status: "active", pulse: false); rimContainer.opacity = 0.72; let col = NSColor.hudSky
-        fxContainer.addSublayer(makeShape(frame: CGRect(x: clickAt.x - 4, y: clickAt.y - 4, width: 8, height: 8), path: CGPath(ellipseIn: CGRect(x: 0, y: 0, width: 8, height: 8), transform: nil), fill: col.withAlphaComponent(0.95).cgColor))
+        fxContainer.addSublayer(makeShape(frame: CGRect(x: clickAt.x - 4, y: clickAt.y - 4, width: 8, height: 8), path: VisualCache.dotPath8, fill: col.withAlphaComponent(0.95).cgColor))
         for (r, fa, sa, lw) in [(24.0, 0.12, 0.85, 1.6), (38.0, 0.0, 0.48, 1.1)] as [(CGFloat, CGFloat, CGFloat, CGFloat)] {
             fxContainer.addSublayer(makeShape(frame: CGRect(x: clickAt.x - r, y: clickAt.y - r, width: r * 2, height: r * 2), path: CGPath(ellipseIn: CGRect(x: 0, y: 0, width: r * 2, height: r * 2), transform: nil), fill: fa > 0 ? col.withAlphaComponent(fa).cgColor : nil, stroke: col.withAlphaComponent(sa).cgColor, lw: lw))
         }

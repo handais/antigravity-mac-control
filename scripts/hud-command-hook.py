@@ -1,12 +1,18 @@
 #!/usr/bin/env python3
 """Antigravity PreToolUse observer hook: show HUD status only for desktop-control commands."""
-import json, os, re, shlex, sys
+import json, os, re, sys
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path: sys.path.insert(0, SCRIPT_DIR)
 _ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+_SHELL_META_RE = re.compile(r"""['"\\#();<>|&\n\v\f]""")
+_FALLBACK_SPLIT_RE = re.compile(r"(?:&&|\|\||[;\n|()])+")
 _SEP_TOKS = frozenset({";", "|", "||", "&", "&&", "(", ")", "\n"})
 _PEEKABOO_SKIP = frozenset({"see", "image", "capture", "list", "permissions", "version", "--version", "-v", "help", "--help", "-h"})
 def _iter_segments(cmd):
+    if cmd.isascii() and not _SHELL_META_RE.search(cmd):
+        if toks := cmd.split(): yield toks
+        return
+    import shlex
     try:
         lex = shlex.shlex(cmd, posix=True, punctuation_chars=True); lex.whitespace_split = True; seg = []
         for tok in lex:
@@ -15,16 +21,16 @@ def _iter_segments(cmd):
             else: seg.append(tok)
         if seg: yield seg
     except ValueError:
-        for p in re.split(r"(?:&&|\|\||[;\n|()])+", cmd):
+        for p in _FALLBACK_SPLIT_RE.split(cmd):
             if toks := p.split(): yield toks
 def _extract_exec_and_args(tokens):
     i = 0
     while i < len(tokens):
         t = tokens[i]
-        if _ENV_ASSIGN_RE.match(t) or t in ("command", "exec", "nohup", "sudo"): i += 1
+        if ("=" in t and _ENV_ASSIGN_RE.match(t)) or t in ("command", "exec", "nohup", "sudo"): i += 1
         elif t == "env":
             i += 1
-            while i < len(tokens) and (tokens[i].startswith("-") or _ENV_ASSIGN_RE.match(tokens[i])): i += 1
+            while i < len(tokens) and (tokens[i].startswith("-") or ("=" in tokens[i] and _ENV_ASSIGN_RE.match(tokens[i]))): i += 1
         else: return t, tokens[i + 1:]
     return "", []
 def _detect_desktop_command(cmd):
