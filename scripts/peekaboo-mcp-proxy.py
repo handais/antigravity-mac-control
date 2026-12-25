@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Transparent MCP stdio proxy for Peekaboo: HUD telemetry, abort/mode gate, broker L2 coordination & stuck-modifier guard."""
 import ctypes, importlib.util, json, os, re, select, signal, socket, stat, subprocess, sys, threading, time
+from uuid import uuid4
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 if SCRIPT_DIR not in sys.path: sys.path.insert(0, SCRIPT_DIR)
 try: import hud
@@ -130,9 +131,36 @@ def _is_abort_active(ttl=15.0):
         try: os.unlink(flag)
         except OSError: pass
     return False
+def _json_bytes(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
+
+def _frame_response(use_content_length, *parts):
+    if use_content_length:
+        header = f"Content-Length: {sum(map(len, parts))}\r\n\r\n".encode("ascii")
+        return b"".join((header, *parts))
+    return b"".join((*parts, b"\n"))
+
 def _encode_response(obj, use_content_length):
-    body = json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8", "replace")
-    return (f"Content-Length: {len(body)}\r\n\r\n".encode("ascii") + body) if use_content_length else (body + b"\n")
+    return _frame_response(use_content_length, _json_bytes(obj))
+
+_IMAGE_DATA = re.compile(rb'"data"\s*:\s*"([A-Za-z0-9+/=]{65536,})"')
+
+def _append_observation(body, seen, use_content_length):
+    """Keep large unescaped base64 strings out of the JSON decoder and encoder."""
+    match = _IMAGE_DATA.search(body) if len(body) > 65536 else None
+    if match:
+        start, end = match.span(1)
+        marker = uuid4().hex.encode("ascii")
+        envelope = body[:start] + marker + body[end:]
+    else:
+        envelope = body
+    msg = json.loads(envelope)
+    msg["result"]["content"].append({"type": "text", "text": seen})
+    encoded = _json_bytes(msg)
+    if not match: return _frame_response(use_content_length, encoded)
+    prefix, found, suffix = encoded.partition(marker)
+    if not found: return _frame_response(use_content_length, encoded)
+    return _frame_response(use_content_length, prefix, memoryview(body)[start:end], suffix)
 
 class FrameReader:
     """Splits a stream into (raw, body) frames: Content-Length (any header order) or O(N) NDJSON."""
@@ -353,8 +381,8 @@ def main():
             return None
         finally:
             release_fg_box(fg_box)
-    def handle_server_msg(body):
-        """Returns the reply with an observation appended, or None to pass it on unchanged."""
+    def handle_server_msg(body, use_content_length):
+        """Returns a framed reply with an observation, or None to pass it on unchanged."""
         with p_lock:
             if not pending: return None
         if body.lstrip()[:1] == b"[":
@@ -367,12 +395,12 @@ def main():
                 rid = json.dumps(item["id"]); r = item.get("result")
                 is_err = bool(item.get("error")) or (isinstance(r, dict) and bool(r.get("isError")))
                 if _finish_one(rid, is_err, msg_obj=item) is not None: modified = True
-            return items if modified else None
+            return _encode_response(items, use_content_length) if modified else None
         rid, is_err = _extract_reply_meta(body)
         if rid is None: return None
         seen = _finish_one(rid, is_err)
         if seen is None: return None
-        msg = json.loads(body); msg["result"]["content"].append({"type": "text", "text": seen}); return msg
+        return _append_observation(body, seen, use_content_length)
     def pump(src, dst, is_client):
         rdr = FrameReader(src)
         try:
@@ -385,9 +413,9 @@ def main():
                     except Exception as e: sys.stderr.write(f"[mac-control] message refused, gate failed: {e!r}\n"); continue
                     dst.write(raw); dst.flush()
                 else:
-                    try: msg = handle_server_msg(body)
+                    try: msg = handle_server_msg(body, raw[:1] in (b"C", b"c"))
                     except Exception: msg = None
-                    write_client(raw if msg is None else _encode_response(msg, raw[:1] in (b"C", b"c")))
+                    write_client(raw if msg is None else msg)
         except Exception: pass
         finally:
             if is_client:

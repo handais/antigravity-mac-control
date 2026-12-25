@@ -20,6 +20,26 @@ for line in sys.stdin:
 
 
 class ProxyObservation(unittest.TestCase):
+    def test_image_observations_preserve_content_and_framing(self):
+        seen = '屏幕 "OK" @1,2\nNext @3,4'
+        large = "AB+/" * 32768
+        for data, escaped in (("short", False), (large, False), (large, True)):
+            msg = {"jsonrpc": "2.0", "id": "a", "result": {"content": [
+                {"type": "text", "text": '"data":"not an image"'},
+                {"type": "image", "data": data, "mimeType": "image/jpeg"},
+                {"type": "image", "data": "other", "mimeType": "image/png"},
+            ], "isError": False}}
+            body = json.dumps(msg).encode()
+            if escaped: body = body.replace(b"/", br"\/")
+            msg["result"]["content"].append({"type": "text", "text": seen})
+            for use_cl in (False, True):
+                with self.subTest(size=len(data), escaped=escaped, use_cl=use_cl), \
+                        mock.patch.object(json, "loads", wraps=json.loads) as decode:
+                    self.assertEqual(proxy._append_observation(body, seen, use_cl),
+                                     proxy._encode_response(msg, use_cl))
+                    if not escaped:
+                        self.assertLess(len(decode.call_args.args[0]), 1024)
+
     def test_only_actions_and_images_are_observed(self):
         obs = proxy.Observer()
         replies = {"observe_front": {"ok": True, "app": "A", "screenText": ["OK @1,2"]}, "capture": {"ok": True, "ocrElements": [{"text": "OK", "cx": 1, "cy": 2}]}}
