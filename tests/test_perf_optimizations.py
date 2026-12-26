@@ -104,8 +104,8 @@ class ProxyPerfTests(unittest.TestCase):
             self.assertEqual(len(bc._buf), 0)
         finally:
             bc.close()
-            s2.close()
             t.join(timeout=5)
+            s2.close()
 
     def test_yield_skips_broker_rpc_when_user_is_idle(self):
         broker = mock.Mock()
