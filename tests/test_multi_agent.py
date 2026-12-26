@@ -232,7 +232,7 @@ class MultiAgentBrokerTests(unittest.TestCase):
             self.assertEqual(sa["brokerPid"], sb["brokerPid"])
             self.assertEqual((sa["execMode"], sa["actionSpeed"]), ("dry_run", "slow"))
             self.assertEqual((sb["execMode"], sb["actionSpeed"]), ("background", "fast"))
-            self.assertGreaterEqual(sa["connectedClients"], 2)
+            self.assertGreaterEqual(sb["connectedClients"], 2)
 
     def test_per_client_ax_store_isolation(self):
         with LiveClient(self.td) as a, LiveClient(self.td) as b:

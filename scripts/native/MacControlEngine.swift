@@ -12,3214 +12,2437 @@ import UniformTypeIdentifiers
 import VideoToolbox
 import Vision
 
-private extension Dictionary where Key == String, Value == Any {
-    func str(_ k: String) -> String? { (self[k] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) }
-    func low(_ k: String, _ fb: String = "") -> String { str(k)?.lowercased() ?? fb }
-    func dbl(_ k: String) -> Double? { (self[k] as? NSNumber)?.doubleValue }
-    func int(_ k: String) -> Int? { (self[k] as? NSNumber)?.intValue }
-    func i32(_ k: String) -> Int32? { (self[k] as? NSNumber)?.int32Value }
-    func bool(_ k: String, _ fb: Bool = false) -> Bool { (self[k] as? Bool) ?? fb }
+typealias Dict = [String: Any]
+typealias ToolRes = (ok: Bool, info: Dict, error: String?)
+typealias CfgVal = (enabled: Bool, mode: String, execMode: String, actionSpeed: String)
+typealias WaitBaseline = (wid: Int?, disp: Int, sample: FrameSample)
+
+extension NSLocking {
+  func sync<T>(_ b: () throws -> T) rethrows -> T { lock(); defer { unlock() }; return try b() }
 }
-private func jsonString(_ obj: Any) -> String { (try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}" }
-private func parseJSONObject(_ data: Data) -> [String: Any]? { (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] }
-private func clipStr(_ s: String?, limit: Int = 120) -> String? { guard let t = s?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty else { return nil }; return t.count <= limit ? t : String(t.prefix(limit - 1)) + "…" }
-private func envStr(_ k: String) -> String? { let v = (ProcessInfo.processInfo.environment[k] ?? "").trimmingCharacters(in: .whitespacesAndNewlines); return v.isEmpty ? nil : v }
-private func envLow(_ k: String) -> String { (envStr(k) ?? "").lowercased() }
-private func normalizePathNoSymlinks(_ p: String) -> String {
-    var s = p
-    while s.contains("//") { s = s.replacingOccurrences(of: "//", with: "/") }
-    if s.count > 1 && s.hasSuffix("/") { s.removeLast() }
-    return s
+extension String { var trimmed: String { trimmingCharacters(in: .whitespacesAndNewlines) } }
+extension Dictionary where Key == String, Value == Any {
+  func s(_ k: String) -> String? { self[k] as? String }
+  func str(_ k: String) -> String? { (self[k] as? String)?.trimmed }
+  func low(_ k: String, _ fb: String = "") -> String { str(k)?.lowercased() ?? fb }
+  func dbl(_ k: String) -> Double? { (self[k] as? NSNumber)?.doubleValue }
+  func int(_ k: String) -> Int? { (self[k] as? NSNumber)?.intValue }
+  func i32(_ k: String) -> Int32? { (self[k] as? NSNumber)?.int32Value }
+  func bool(_ k: String, _ fb: Bool = false) -> Bool { (self[k] as? Bool) ?? fb }
+  func dict(_ k: String) -> Dict? { self[k] as? Dict }
+  func arr(_ k: String) -> [Dict]? { self[k] as? [Dict] }
+  func clamp(_ k: String, _ lo: Int, _ hi: Int, _ fb: Int) -> Int { min(hi, max(lo, int(k) ?? fb)) }
+  func clampD(_ k: String, _ lo: Double, _ hi: Double, _ fb: Double) -> Double {
+    let v = dbl(k) ?? fb
+    return v.isFinite ? min(hi, max(lo, v)) : fb
+  }
 }
-private func xdgPath(_ envKey: String, _ rel: String) -> String {
-    let base = normalizePathNoSymlinks(envStr(envKey) ?? "\(FileManager.default.homeDirectoryForCurrentUser.path)/\(rel)")
-    return base == "/" ? "/antigravity-mac-control" : "\(base)/antigravity-mac-control"
+
+let fm = FileManager.default, gStateLock = NSLock(), gRGBSpace = CGColorSpaceCreateDeviceRGB(), gGraySpace = CGColorSpaceCreateDeviceGray()
+let gJpegUTI = UTType.jpeg.identifier as CFString, gPngUTI = UTType.png.identifier as CFString, gAgentEventMagic: Int64 = 0x4D434147
+let _validExecModes: Set<String> = ["guide", "dry_run", "background", "drive"], _validActionSpeeds: Set<String> = ["slow", "balanced", "fast"]
+
+func nowT() -> CFAbsoluteTime { CFAbsoluteTimeGetCurrent() }
+func pause(_ s: Double) { Thread.sleep(forTimeInterval: s) }
+func ir(_ v: Double) -> Int { v.isFinite ? Int(max(-1e15, min(1e15, v)).rounded()) : 0 }
+func msSince(_ t: CFAbsoluteTime) -> Int { ir((nowT() - t) * 1000) }
+var frontApp: NSRunningApplication? { NSWorkspace.shared.frontmostApplication }
+func withStateLock<T>(_ b: () -> T) -> T { gStateLock.sync(b) }
+func dict(_ d: [String: Any?]) -> Dict { d.compactMapValues { $0 } }
+func merge(_ base: Dict, _ extra: [String: Any?]) -> Dict { base.merging(dict(extra)) { _, v in v } }
+func okRes(_ d: [String: Any?]) -> ToolRes { (true, merge(["ok": true], d), nil) }
+func errRes(_ msg: String, _ d: [String: Any?] = [:]) -> ToolRes { (false, merge(["ok": false], d), msg) }
+func jsonString(_ o: Any) -> String {
+  (try? JSONSerialization.data(withJSONObject: o, options: [.withoutEscapingSlashes])).flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
 }
-private func fnv1aHex(_ s: String) -> String {
-    var h: UInt64 = 14695981039346656037
-    for b in s.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
-    return String(format: "%012llx", h & 0xFFFFFFFFFFFF)
+func parseJSONObject(_ d: Data) -> Dict? { (try? JSONSerialization.jsonObject(with: d)) as? Dict }
+func clipStr(_ s: String?, limit: Int = 120) -> String? {
+  guard let t = s?.trimmed, !t.isEmpty else { return nil }
+  return t.count <= limit ? t : String(t.prefix(limit - 1)) + "…"
 }
-private func resolveShortSocketDir(_ cacheDir: String) -> String {
-    var buf = [CChar](repeating: 0, count: Int(PATH_MAX)); let len = confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count)
-    let tmpBase = (len > 1 && len < buf.count ? String(cString: buf) : NSTemporaryDirectory()).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-    let shortDir = "/\(tmpBase)/ag-mc-\(getuid())"; var st = stat()
-    if lstat(shortDir, &st) == 0 && ((st.st_mode & S_IFMT) != S_IFDIR || (st.st_mode & S_IFMT) == S_IFLNK || st.st_uid != getuid()) { return cacheDir }
-    try? FileManager.default.createDirectory(atPath: shortDir, withIntermediateDirectories: true); chmod(shortDir, 0o700)
-    return shortDir
+func envStr(_ k: String) -> String? { let v = (ProcessInfo.processInfo.environment[k] ?? "").trimmed; return v.isEmpty ? nil : v }
+func xdgPath(_ k: String, _ rel: String) -> String {
+  var s = envStr(k) ?? "\(fm.homeDirectoryForCurrentUser.path)/\(rel)"
+  while s.contains("//") { s = s.replacingOccurrences(of: "//", with: "/") }
+  if s.count > 1 && s.hasSuffix("/") { s.removeLast() }
+  return s == "/" ? "/antigravity-mac-control" : "\(s)/antigravity-mac-control"
 }
-private let gCacheDir = xdgPath("XDG_CACHE_HOME", ".cache"), gDefaultConfigFile = "\(xdgPath("XDG_CONFIG_HOME", ".config"))/hud.json"
-private let gAbortPath = "\(gCacheDir)/abort.flag", gActivityPath = "\(gCacheDir)/last-gui-activity"
-private let gBrokerPidPath = "\(gCacheDir)/broker.pid", gBrokerMetaPath = "\(gCacheDir)/broker.meta"
-private let gBrokerLockPath = "\(gCacheDir)/broker.lock", gBrokerStartLockPath = "\(gCacheDir)/broker-start.lock"
-private let gScriptsDir = envStr("MAC_CONTROL_SCRIPTS_DIR")
-private let gRGBSpace = CGColorSpaceCreateDeviceRGB(), gGraySpace = CGColorSpaceCreateDeviceGray()
-private let gJpegUTI = UTType.jpeg.identifier as CFString, gPngUTI = UTType.png.identifier as CFString
-private let gSkyLightAvailable: Bool = { guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else { return false }; dlclose(h); return true }()
-private let gVirtualDisplayAvailable: Bool = NSClassFromString("CGVirtualDisplay") != nil
-private let gAgentEventMagic: Int64 = 0x4D434147 // "MCAG" — distinguishes broker-injected CGEvents from physical human HID events
-private let gHudSocketPath: String = {
-    let direct = "\(gCacheDir)/hud.sock"; if direct.utf8.count < 100 { return direct }
-    return "\(resolveShortSocketDir(gCacheDir))/hud.sock"
+func fnv1aHex(_ s: String) -> String {
+  var h: UInt64 = 14695981039346656037
+  for b in s.utf8 { h = (h ^ UInt64(b)) &* 1099511628211 }
+  return String(format: "%012llx", h & 0xFFFFFFFFFFFF)
+}
+func mkdir700(_ d: String) { try? fm.createDirectory(atPath: d, withIntermediateDirectories: true); chmod(d, 0o700) }
+func writePrivateFile(_ p: String, _ t: String) { try? Data(t.utf8).write(to: URL(fileURLWithPath: p), options: .atomic); chmod(p, 0o600) }
+@discardableResult
+func runProcess(_ bin: String, _ args: [String], env: [String: String]? = nil, wait: Bool = true) -> Int32? {
+  let p = Process()
+  p.executableURL = URL(fileURLWithPath: bin); p.arguments = args
+  p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
+  if let e = env { p.environment = e }
+  guard (try? p.run()) != nil else { return nil }
+  if wait { p.waitUntilExit() }
+  return wait ? p.terminationStatus : 0
+}
+func resolveSocketPath(_ name: String, hashIfShort: Bool = false) -> String {
+  let direct = "\(gCacheDir)/\(name)"
+  if direct.utf8.count < 100 { return direct }
+  var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+  let len = confstr(_CS_DARWIN_USER_TEMP_DIR, &buf, buf.count)
+  let base = (len > 1 && len < buf.count ? String(cString: buf) : NSTemporaryDirectory()).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+  let shortDir = "/\(base)/ag-mc-\(getuid())"
+  var st = stat()
+  if lstat(shortDir, &st) == 0 && ((st.st_mode & S_IFMT) != S_IFDIR || (st.st_mode & S_IFMT) == S_IFLNK || st.st_uid != getuid()) { return direct }
+  mkdir700(shortDir)
+  return "\(shortDir)/\(hashIfShort ? "b-\(fnv1aHex(gCacheDir)).sock" : name)"
+}
+func openUnixSocket(_ path: String, type: Int32, bind: Bool, nonBlock: Bool = false) -> (fd: Int32, err: Int32) {
+  if bind { unlink(path) }
+  let fd = socket(AF_UNIX, type, 0)
+  guard fd >= 0 else { return (-1, errno) }
+  if nonBlock { _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK) }
+  var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX)
+  let cs = path.utf8CString
+  guard cs.count <= MemoryLayout.size(ofValue: addr.sun_path) else { close(fd); return (-1, ENAMETOOLONG) }
+  withUnsafeMutableBytes(of: &addr.sun_path) { d in cs.withUnsafeBytes { d.copyMemory(from: $0) } }
+  let oldM: mode_t = bind ? umask(0o077) : 0
+  let sl = socklen_t(MemoryLayout<sockaddr_un>.size)
+  let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { bind ? Darwin.bind(fd, $0, sl) : Darwin.connect(fd, $0, sl) } }
+  if bind { umask(oldM) }
+  if rc == 0 { if bind { chmod(path, 0o600) }; return (fd, 0) }
+  let e = errno; close(fd); return (-1, e)
+}
+func setNoSigPipe(_ fd: Int32) { var one: Int32 = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size)) }
+
+let gCacheDir = xdgPath("XDG_CACHE_HOME", ".cache"), gDefaultConfigFile = "\(xdgPath("XDG_CONFIG_HOME", ".config"))/hud.json"
+let gAbortPath = "\(gCacheDir)/abort.flag", gActivityPath = "\(gCacheDir)/last-gui-activity"
+let gScriptsDir = envStr("MAC_CONTROL_SCRIPTS_DIR"), gHudSocketPath = resolveSocketPath("hud.sock"), gBrokerSocketPath = resolveSocketPath("broker.sock", hashIfShort: true)
+let gSkyLightAvailable: Bool = { guard let h = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY) else { return false }; dlclose(h); return true }()
+let gVirtualDisplayAvailable = NSClassFromString("CGVirtualDisplay") != nil
+let gBinarySignature: String = {
+  if let h = envStr("MAC_CONTROL_BIN_HASH") { return h }
+  var st = stat()
+  return stat(CommandLine.arguments.first ?? "", &st) == 0 ? "\(st.st_ino)-\(st.st_size)-\(st.st_mtimespec.tv_sec)" : "2.3.0"
 }()
-private let gBrokerSocketPath: String = {
-    let direct = "\(gCacheDir)/broker.sock"; if direct.utf8.count < 100 { return direct }
-    return "\(resolveShortSocketDir(gCacheDir))/b-\(fnv1aHex(gCacheDir)).sock"
-}()
-private let gBinarySignature: String = {
-    if let h = envStr("MAC_CONTROL_BIN_HASH") { return h }
-    let path = CommandLine.arguments.first ?? ""; var st = stat()
-    if stat(path, &st) == 0 { return "\(st.st_ino)-\(st.st_size)-\(st.st_mtimespec.tv_sec)" }
-    return "2.3.0"
-}()
-private let gStateLock = NSLock(), _validExecModes: Set<String> = ["guide", "dry_run", "background", "drive"], _validActionSpeeds: Set<String> = ["slow", "balanced", "fast"]
-private var gCfgCacheMap: [String: (cachedAt: CFAbsoluteTime, mtimeSec: Int, mtimeNsec: Int, size: off_t, val: (enabled: Bool, mode: String, execMode: String, actionSpeed: String))] = [:]
-private var gAbortCheckAt: CFAbsoluteTime = 0, gAbortCached = false, gCacheDirReady = false, gLastActivityWrite: CFAbsoluteTime = 0, gLastHudSpawnTime: CFAbsoluteTime = 0, gHudFd: Int32 = -1
-private var gManualAxPids = Set<pid_t>(), gLastCapAtByTarget: [String: CFAbsoluteTime] = [:], gSckGlobalCooldownUntil: CFAbsoluteTime = 0, gStreamCooldownByTarget: [String: CFAbsoluteTime] = [:]
-private func isSckGlobalCooling(_ now: CFAbsoluteTime) -> Bool { gStateLock.lock(); defer { gStateLock.unlock() }; return now < gSckGlobalCooldownUntil }
-private func isStreamCooling(_ key: String, _ now: CFAbsoluteTime) -> Bool { gStateLock.lock(); defer { gStateLock.unlock() }; return now < gSckGlobalCooldownUntil || (gStreamCooldownByTarget[key].map { now < $0 } ?? false) }
-private func markStreamCooldown(_ key: String, secs: Double = 60.0) {
-    let now = CFAbsoluteTimeGetCurrent()
-    gStateLock.lock()
+var gAbortCheckAt: CFAbsoluteTime = 0, gAbortCached = false, gCacheDirReady = false, gLastActivityWrite: CFAbsoluteTime = 0, gLastHudSpawnTime: CFAbsoluteTime = 0, gHudFd: Int32 = -1
+var gManualAxPids = Set<pid_t>(), gLastCapAtByTarget: [String: CFAbsoluteTime] = [:], gSckGlobalCooldownUntil: CFAbsoluteTime = 0, gStreamCooldownByTarget: [String: CFAbsoluteTime] = [:]
+var gWinListCache: [Bool: (at: CFAbsoluteTime, records: [WindowRecord])] = [:], gIsBrokerDaemon = false, gMainQueueRunning = false, gBrokerSources: [AnyObject] = []
+
+func isStreamCooling(_ k: String, _ now: CFAbsoluteTime) -> Bool {
+  withStateLock { now < gSckGlobalCooldownUntil || (gStreamCooldownByTarget[k].map { now < $0 } ?? false) }
+}
+func markStreamCooldown(_ k: String, secs: Double = 60.0) {
+  let now = nowT()
+  withStateLock {
     if gStreamCooldownByTarget.count >= 32 { gStreamCooldownByTarget = gStreamCooldownByTarget.filter { now < $0.value } }
-    gStreamCooldownByTarget[key] = now + secs
-    gStateLock.unlock()
+    gStreamCooldownByTarget[k] = now + secs
+  }
 }
-private var gWinListCache: [Bool: (at: CFAbsoluteTime, records: [WindowRecord])] = [:]
-private func invalidateWindowListCache() { gStateLock.lock(); gWinListCache.removeAll(keepingCapacity: true); gStateLock.unlock() }
-private var gIsBrokerDaemon = false
-private var gMainQueueRunning = false
-private var gBrokerSources: [AnyObject] = []
+func invalidateWindowListCache() { withStateLock { gWinListCache.removeAll(keepingCapacity: true) } }
 
-// MARK: - Per-Client Isolated Context & Environment Overrides
-private final class ClientContext {
-    let clientId: String
-    let clientPid: Int32
-    let agentLabel: String?
-    let configFile: String
-    let envExecMode: String?
-    let envActionSpeed: String?
-    let envHudEnabled: Bool?
-    let envHudMode: String?
-    let envCaptureText: Bool?
-    let envPoliteYield: Bool?
-    let envPoliteYieldSec: Double?
-    let envPoliteYieldMaxSec: Double?
-    let envConfirmGate: Bool?
-    let envConfirmTimeoutSec: Double?
-    let envAllowLlmConfirm: Bool
-    let envLockTimeoutMs: Int?
-    let axStore = AxStore()
-    let frameHashCache = FrameHashCache()
-
-    init(clientId: String, clientPid: Int32, agentLabel: String?, configFile: String,
-         envExecMode: String?, envActionSpeed: String?, envHudEnabled: Bool?, envHudMode: String?,
-         envCaptureText: Bool?, envPoliteYield: Bool?, envPoliteYieldSec: Double?, envPoliteYieldMaxSec: Double?,
-         envConfirmGate: Bool?, envConfirmTimeoutSec: Double?, envAllowLlmConfirm: Bool, envLockTimeoutMs: Int?) {
-        self.clientId = clientId; self.clientPid = clientPid; self.agentLabel = agentLabel; self.configFile = configFile
-        self.envExecMode = envExecMode; self.envActionSpeed = envActionSpeed; self.envHudEnabled = envHudEnabled; self.envHudMode = envHudMode
-        self.envCaptureText = envCaptureText; self.envPoliteYield = envPoliteYield; self.envPoliteYieldSec = envPoliteYieldSec; self.envPoliteYieldMaxSec = envPoliteYieldMaxSec
-        self.envConfirmGate = envConfirmGate; self.envConfirmTimeoutSec = envConfirmTimeoutSec; self.envAllowLlmConfirm = envAllowLlmConfirm; self.envLockTimeoutMs = envLockTimeoutMs
+final class LruCache<K: Hashable, V>: @unchecked Sendable {
+  private final class Node { let k: K; var v: V; weak var prev: Node?; var next: Node?; init(_ k: K, _ v: V) { self.k = k; self.v = v } }
+  private let lock = NSLock(), cap: Int
+  private var map: [K: Node] = [:], head: Node?, tail: Node?
+  init(cap: Int) { self.cap = max(1, cap) }
+  private func detach(_ n: Node) {
+    if let p = n.prev { p.next = n.next } else { head = n.next }
+    if let nx = n.next { nx.prev = n.prev } else { tail = n.prev }
+    n.prev = nil; n.next = nil
+  }
+  private func pushFront(_ n: Node) {
+    n.next = head; head?.prev = n; head = n
+    if tail == nil { tail = n }
+  }
+  func get(_ k: K) -> V? { lock.sync { guard let n = map[k] else { return nil }; detach(n); pushFront(n); return n.v } }
+  func put(_ k: K, _ v: V) {
+    lock.sync {
+      if let n = map[k] { n.v = v; detach(n); pushFront(n); return }
+      let n = Node(k, v); map[k] = n; pushFront(n)
+      if map.count > cap, let old = tail { detach(old); map.removeValue(forKey: old.k) }
     }
-
-    static func parseBoolEnv(_ raw: String?) -> Bool? {
-        guard let v = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !v.isEmpty else { return nil }
-        if ["0", "false", "off", "no"].contains(v) { return false }
-        if ["1", "true", "on", "yes"].contains(v) { return true }
-        return nil
-    }
-
-    static func fromProcessEnv(clientId: String = "standalone") -> ClientContext {
-        let em = envLow("MAC_CONTROL_MODE"), asp = envLow("MAC_CONTROL_ACTION_SPEED"), hm = envLow("MAC_CONTROL_HUD_MODE")
-        let capTxt = envStr("MAC_CONTROL_CAPTURE_TEXT").map { $0 != "0" }
-        let cGate = envStr("MAC_CONTROL_CONFIRM_GATE").map { $0 != "0" }
-        return ClientContext(
-            clientId: clientId, clientPid: getpid(), agentLabel: envStr("MAC_CONTROL_AGENT_ID"), configFile: gDefaultConfigFile,
-            envExecMode: _validExecModes.contains(em) ? em : nil,
-            envActionSpeed: _validActionSpeeds.contains(asp) ? asp : nil,
-            envHudEnabled: parseBoolEnv(envStr("MAC_CONTROL_HUD")),
-            envHudMode: (hm == "quiet" || hm == "full") ? hm : nil,
-            envCaptureText: capTxt,
-            envPoliteYield: parseBoolEnv(envStr("MAC_CONTROL_POLITE_YIELD")),
-            envPoliteYieldSec: envStr("MAC_CONTROL_POLITE_YIELD_SEC").flatMap(Double.init),
-            envPoliteYieldMaxSec: envStr("MAC_CONTROL_POLITE_YIELD_MAX_SEC").flatMap(Double.init),
-            envConfirmGate: cGate,
-            envConfirmTimeoutSec: envStr("MAC_CONTROL_CONFIRM_TIMEOUT_SEC").flatMap(Double.init),
-            envAllowLlmConfirm: envStr("MAC_CONTROL_ALLOW_LLM_CONFIRM") == "1",
-            envLockTimeoutMs: envStr("MAC_CONTROL_LOCK_TIMEOUT_MS").flatMap(Int.init)
-        )
-    }
-
-    static func processEnvDict() -> [String: Any] {
-        var d: [String: Any] = ["configFile": gDefaultConfigFile]
-        for k in ["MAC_CONTROL_MODE", "MAC_CONTROL_ACTION_SPEED", "MAC_CONTROL_HUD", "MAC_CONTROL_HUD_MODE",
-                  "MAC_CONTROL_CAPTURE_TEXT", "MAC_CONTROL_POLITE_YIELD", "MAC_CONTROL_POLITE_YIELD_SEC",
-                  "MAC_CONTROL_POLITE_YIELD_MAX_SEC", "MAC_CONTROL_CONFIRM_GATE", "MAC_CONTROL_CONFIRM_TIMEOUT_SEC",
-                  "MAC_CONTROL_ALLOW_LLM_CONFIRM", "MAC_CONTROL_LOCK_TIMEOUT_MS", "MAC_CONTROL_AGENT_ID"] {
-            if let v = envStr(k) { d[k] = v }
-        }
-        return d
-    }
-
-    static func fromHello(_ params: [String: Any], fallbackClientId: String) -> ClientContext {
-        let env = params["env"] as? [String: Any] ?? [:]
-        func es(_ k: String) -> String? { env.str(k).flatMap { $0.isEmpty ? nil : $0 } }
-        let em = (es("MAC_CONTROL_MODE") ?? "").lowercased(), asp = (es("MAC_CONTROL_ACTION_SPEED") ?? "").lowercased(), hm = (es("MAC_CONTROL_HUD_MODE") ?? "").lowercased()
-        let cid = params.str("clientId").flatMap { $0.isEmpty ? nil : $0 } ?? fallbackClientId
-        return ClientContext(
-            clientId: cid, clientPid: params.i32("pid") ?? 0, agentLabel: es("MAC_CONTROL_AGENT_ID"),
-            configFile: env.str("configFile").flatMap { $0.isEmpty ? nil : $0 } ?? gDefaultConfigFile,
-            envExecMode: _validExecModes.contains(em) ? em : nil,
-            envActionSpeed: _validActionSpeeds.contains(asp) ? asp : nil,
-            envHudEnabled: parseBoolEnv(es("MAC_CONTROL_HUD")),
-            envHudMode: (hm == "quiet" || hm == "full") ? hm : nil,
-            envCaptureText: es("MAC_CONTROL_CAPTURE_TEXT").map { $0 != "0" },
-            envPoliteYield: parseBoolEnv(es("MAC_CONTROL_POLITE_YIELD")),
-            envPoliteYieldSec: es("MAC_CONTROL_POLITE_YIELD_SEC").flatMap(Double.init),
-            envPoliteYieldMaxSec: es("MAC_CONTROL_POLITE_YIELD_MAX_SEC").flatMap(Double.init),
-            envConfirmGate: es("MAC_CONTROL_CONFIRM_GATE").map { $0 != "0" },
-            envConfirmTimeoutSec: es("MAC_CONTROL_CONFIRM_TIMEOUT_SEC").flatMap(Double.init),
-            envAllowLlmConfirm: es("MAC_CONTROL_ALLOW_LLM_CONFIRM") == "1",
-            envLockTimeoutMs: es("MAC_CONTROL_LOCK_TIMEOUT_MS").flatMap(Int.init)
-        )
-    }
-
-    var lockTimeoutMs: Int { min(60000, max(100, envLockTimeoutMs ?? 30000)) }
+  }
+  func remove(_ k: K) { lock.sync { if let n = map.removeValue(forKey: k) { detach(n) } } }
 }
 
-private func readConfigCached(for ctx: ClientContext) -> (enabled: Bool, mode: String, execMode: String, actionSpeed: String) {
-    let path = ctx.configFile, now = CFAbsoluteTimeGetCurrent()
-    gStateLock.lock()
-    var base: (enabled: Bool, mode: String, execMode: String, actionSpeed: String)
-    if let hit = gCfgCacheMap[path], now - hit.cachedAt < 0.25 && hit.mtimeSec >= 0 {
-        base = hit.val
+final class ClientContext {
+  static let envKeys = [
+    "MAC_CONTROL_MODE", "MAC_CONTROL_ACTION_SPEED", "MAC_CONTROL_HUD", "MAC_CONTROL_HUD_MODE",
+    "MAC_CONTROL_CAPTURE_TEXT", "MAC_CONTROL_POLITE_YIELD", "MAC_CONTROL_POLITE_YIELD_SEC",
+    "MAC_CONTROL_POLITE_YIELD_MAX_SEC", "MAC_CONTROL_CONFIRM_GATE", "MAC_CONTROL_CONFIRM_TIMEOUT_SEC",
+    "MAC_CONTROL_ALLOW_LLM_CONFIRM", "MAC_CONTROL_LOCK_TIMEOUT_MS", "MAC_CONTROL_AGENT_ID",
+  ]
+  let clientId: String, clientPid: Int32, configFile: String, env: [String: String], axStore = AxStore(), frameHashCache = FrameHashCache()
+  init(clientId: String, clientPid: Int32, configFile: String, env: [String: String]) {
+    (self.clientId, self.clientPid, self.configFile, self.env) = (clientId, clientPid, configFile, env)
+  }
+  static func fromProcessEnv(clientId: String = "standalone") -> ClientContext {
+    ClientContext(clientId: clientId, clientPid: getpid(), configFile: gDefaultConfigFile, env: Dictionary(uniqueKeysWithValues: envKeys.compactMap { k in envStr(k).map { (k, $0) } }))
+  }
+  static func processEnvDict() -> Dict {
+    var d: Dict = ["configFile": gDefaultConfigFile]
+    for k in envKeys { if let v = envStr(k) { d[k] = v } }
+    return d
+  }
+  static func fromHello(_ p: Dict, fallbackClientId: String) -> ClientContext {
+    let raw = p.dict("env") ?? [:], m = Dictionary(uniqueKeysWithValues: envKeys.compactMap { k in raw.str(k).flatMap { $0.isEmpty ? nil : (k, $0) } })
+    return ClientContext(clientId: p.str("clientId").flatMap { $0.isEmpty ? nil : $0 } ?? fallbackClientId, clientPid: p.i32("pid") ?? 0, configFile: raw.str("configFile").flatMap { $0.isEmpty ? nil : $0 } ?? gDefaultConfigFile, env: m)
+  }
+  func elow(_ k: String) -> String? { env[k]?.lowercased() }
+  func eb(_ k: String) -> Bool? {
+    guard let v = elow(k), !v.isEmpty else { return nil }
+    return ["0", "false", "off", "no"].contains(v) ? false : (["1", "true", "on", "yes"].contains(v) ? true : nil)
+  }
+  func ed(_ k: String) -> Double? { env[k].flatMap(Double.init) }
+  var lockTimeoutMs: Int { min(60000, max(100, env["MAC_CONTROL_LOCK_TIMEOUT_MS"].flatMap(Int.init) ?? 30000)) }
+}
+
+let gCfgCache = LruCache<String, (at: CFAbsoluteTime, sec: Int, nsec: Int, size: off_t, val: CfgVal)>(cap: 32)
+func readConfigCached(for ctx: ClientContext) -> CfgVal {
+  let path = ctx.configFile, now = nowT(), base: CfgVal
+  if let h = gCfgCache.get(path), now - h.at < 0.25 && h.sec >= 0 { base = h.val } else {
+    var st = stat(); let has = stat(path, &st) == 0
+    if let h = gCfgCache.get(path), has && st.st_mtimespec.tv_sec == h.sec && st.st_mtimespec.tv_nsec == h.nsec && st.st_size == h.size {
+      gCfgCache.put(path, (now, h.sec, h.nsec, h.size, h.val)); base = h.val
     } else {
-        var st = stat(); let hasFile = (stat(path, &st) == 0)
-        if let hit = gCfgCacheMap[path], hasFile && st.st_mtimespec.tv_sec == hit.mtimeSec && st.st_mtimespec.tv_nsec == hit.mtimeNsec && st.st_size == hit.size {
-            gCfgCacheMap[path] = (now, hit.mtimeSec, hit.mtimeNsec, hit.size, hit.val); base = hit.val
-        } else {
-            var en = true, mode = "full", ex = "drive", sp = "balanced"
-            if hasFile, let d = FileManager.default.contents(atPath: path), let o = parseJSONObject(d) {
-                if let e = o["enabled"] as? Bool { en = e }
-                if let m = o["mode"] as? String, m == "quiet" || m == "full" { mode = m }
-                let em = o.low("execMode"); if _validExecModes.contains(em) { ex = em }
-                let asp = o.low("actionSpeed"); if _validActionSpeeds.contains(asp) { sp = asp }
-                gCfgCacheMap[path] = (now, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec, st.st_size, (en, mode, ex, sp))
-            } else {
-                gCfgCacheMap[path] = (now, 0, 0, 0, (en, mode, ex, sp))
-            }
-            if gCfgCacheMap.count > 32 { gCfgCacheMap.removeAll(keepingCapacity: true) }
-            base = (en, mode, ex, sp)
-        }
+      var v: CfgVal = (true, "full", "drive", "balanced")
+      if has, let d = fm.contents(atPath: path), let o = parseJSONObject(d) {
+        if let e = o["enabled"] as? Bool { v.enabled = e }
+        if let m = o.s("mode"), m == "quiet" || m == "full" { v.mode = m }
+        if _validExecModes.contains(o.low("execMode")) { v.execMode = o.low("execMode") }
+        if _validActionSpeeds.contains(o.low("actionSpeed")) { v.actionSpeed = o.low("actionSpeed") }
+        gCfgCache.put(path, (now, st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec, st.st_size, v))
+      } else { gCfgCache.put(path, (now, 0, 0, 0, v)) }
+      base = v
     }
-    gStateLock.unlock()
-    return (ctx.envHudEnabled ?? base.enabled, ctx.envHudMode ?? base.mode, ctx.envExecMode ?? base.execMode, ctx.envActionSpeed ?? base.actionSpeed)
+  }
+  let em = ctx.elow("MAC_CONTROL_MODE").flatMap { _validExecModes.contains($0) ? $0 : nil }
+  let sp = ctx.elow("MAC_CONTROL_ACTION_SPEED").flatMap { _validActionSpeeds.contains($0) ? $0 : nil }
+  let hm = ctx.elow("MAC_CONTROL_HUD_MODE").flatMap { ($0 == "quiet" || $0 == "full") ? $0 : nil }
+  return (ctx.eb("MAC_CONTROL_HUD") ?? base.enabled, hm ?? base.mode, em ?? base.execMode, sp ?? base.actionSpeed)
 }
-private func readExecMode(_ ctx: ClientContext) -> String { readConfigCached(for: ctx).execMode }
-private func readActionSpeed(_ ctx: ClientContext) -> String { readConfigCached(for: ctx).actionSpeed }
-private func isAbortActive(ttl: Double = 15.0) -> Bool {
-    let nowM = CFAbsoluteTimeGetCurrent(); gStateLock.lock()
-    if nowM - gAbortCheckAt < 0.05 { let r = gAbortCached; gStateLock.unlock(); return r }
-    gStateLock.unlock(); var st = stat(); var active = false
-    if stat(gAbortPath, &st) == 0 {
-        let age = Date().timeIntervalSince1970 - (Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9)
-        active = (age >= -0.5 && age <= ttl)
+func isAbortActive(ttl: Double = 15.0) -> Bool {
+  let now = nowT()
+  if let c: Bool = withStateLock({ now - gAbortCheckAt < 0.05 ? gAbortCached : nil }) { return c }
+  var st = stat(), active = false
+  if stat(gAbortPath, &st) == 0 {
+    let age = Date().timeIntervalSince1970 - (Double(st.st_mtimespec.tv_sec) + Double(st.st_mtimespec.tv_nsec) / 1e9)
+    active = (age >= -0.5 && age <= ttl)
+  }
+  withStateLock { gAbortCheckAt = now; gAbortCached = active }
+  return active
+}
+func clearAbortFlag() { unlink(gAbortPath); withStateLock { gAbortCheckAt = 0; gAbortCached = false } }
+func ensureCacheDirReady() { if !withStateLock({ let r = gCacheDirReady; gCacheDirReady = true; return r }) { mkdir700(gCacheDir) } }
+func markGuiActivity() {
+  let now = nowT()
+  if withStateLock({ let s = (now - gLastActivityWrite < 0.8) && access(gActivityPath, F_OK) == 0; if !s { gLastActivityWrite = now }; return s }) { return }
+  ensureCacheDirReady()
+  let fd = open(gActivityPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
+  if fd >= 0 { _ = String(format: "%.3f\n", Date().timeIntervalSince1970).withCString { Darwin.write(fd, $0, strlen($0)) }; close(fd); chmod(gActivityPath, 0o600) }
+}
+func ensureHudRunningIfEnabled(_ ctx: ClientContext, waitSocketMs: Int = 0) {
+  guard readConfigCached(for: ctx).enabled, access(gHudSocketPath, F_OK) != 0 else { return }
+  let now = nowT()
+  if withStateLock({ let s = (now - gLastHudSpawnTime) >= 10.0; if s { gLastHudSpawnTime = now }; return s }) && access(gHudSocketPath, F_OK) != 0 {
+    if let sd = gScriptsDir, fm.fileExists(atPath: "\(sd)/hud.py") { runProcess("/usr/bin/python3", ["\(sd)/hud.py", "start"], wait: false) }
+    else if let best = (try? fm.contentsOfDirectory(atPath: gCacheDir))?
+      .filter({ $0.hasPrefix("mac-control-hud-") && !$0.contains(".tmp.") })
+      .map({ "\(gCacheDir)/\($0)" }).filter({ fm.isExecutableFile(atPath: $0) })
+      .max(by: { ((try? fm.attributesOfItem(atPath: $0)[.modificationDate] as? Date) ?? .distantPast) < ((try? fm.attributesOfItem(atPath: $1)[.modificationDate] as? Date) ?? .distantPast) }) {
+      runProcess(best, ["--socket", gHudSocketPath, "--pid", "\(gCacheDir)/hud.pid"], wait: false)
     }
-    gStateLock.lock(); gAbortCheckAt = nowM; gAbortCached = active; gStateLock.unlock(); return active
-}
-private func clearAbortFlag() { unlink(gAbortPath); gStateLock.lock(); gAbortCheckAt = 0; gAbortCached = false; gStateLock.unlock() }
-private func ensureCacheDirReady() {
-    gStateLock.lock(); let ready = gCacheDirReady; if !ready { gCacheDirReady = true }; gStateLock.unlock()
-    if !ready { try? FileManager.default.createDirectory(atPath: gCacheDir, withIntermediateDirectories: true); chmod(gCacheDir, 0o700) }
-}
-private func markGuiActivity() {
-    let now = CFAbsoluteTimeGetCurrent(); gStateLock.lock()
-    let skip = (now - gLastActivityWrite < 0.8) && access(gActivityPath, F_OK) == 0
-    if !skip { gLastActivityWrite = now }; gStateLock.unlock(); if skip { return }
-    ensureCacheDirReady()
-    let fd = open(gActivityPath, O_WRONLY | O_CREAT | O_TRUNC, 0o600)
-    if fd >= 0 { _ = String(format: "%.3f\n", Date().timeIntervalSince1970).withCString { Darwin.write(fd, $0, strlen($0)) }; close(fd); chmod(gActivityPath, 0o600) }
-}
-private func closeHudSocketLocked() { if gHudFd >= 0 { close(gHudFd); gHudFd = -1 } }
-private func ensureHudRunningIfEnabled(_ ctx: ClientContext, waitSocketMs: Int = 0) {
-    guard readConfigCached(for: ctx).enabled, access(gHudSocketPath, F_OK) != 0 else { return }
-    gStateLock.lock(); let now = CFAbsoluteTimeGetCurrent(), shouldSpawn = (now - gLastHudSpawnTime) >= 10.0; if shouldSpawn { gLastHudSpawnTime = now }; gStateLock.unlock()
-    if shouldSpawn && access(gHudSocketPath, F_OK) != 0 {
-        let p = Process(); p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-        if let sd = gScriptsDir, FileManager.default.fileExists(atPath: "\(sd)/hud.py") { p.executableURL = URL(fileURLWithPath: "/usr/bin/python3"); p.arguments = ["\(sd)/hud.py", "start"]; try? p.run() }
-        else if let best = (try? FileManager.default.contentsOfDirectory(atPath: gCacheDir))?.filter({ $0.hasPrefix("mac-control-hud-") && !$0.contains(".tmp.") }).map({ "\(gCacheDir)/\($0)" }).filter({ FileManager.default.isExecutableFile(atPath: $0) }).max(by: { ((try? FileManager.default.attributesOfItem(atPath: $0)[.modificationDate] as? Date) ?? .distantPast) < ((try? FileManager.default.attributesOfItem(atPath: $1)[.modificationDate] as? Date) ?? .distantPast) }) {
-            p.executableURL = URL(fileURLWithPath: best); p.arguments = ["--socket", gHudSocketPath, "--pid", "\(gCacheDir)/hud.pid"]; try? p.run()
-        }
-    }
-    if waitSocketMs > 0 { let dl = CFAbsoluteTimeGetCurrent() + Double(min(500, waitSocketMs)) / 1000; while CFAbsoluteTimeGetCurrent() < dl && access(gHudSocketPath, F_OK) != 0 { Thread.sleep(forTimeInterval: 0.015) } }
-}
-private func connectHudSocketLocked() -> Int32 {
-    if gHudFd >= 0 { return gHudFd }
-    let fd = socket(AF_UNIX, SOCK_DGRAM, 0); guard fd >= 0 else { return -1 }
-    _ = fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK)
-    var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX); let cs = gHudSocketPath.utf8CString
-    guard cs.count <= MemoryLayout.size(ofValue: addr.sun_path) else { close(fd); return -1 }
-    withUnsafeMutableBytes(of: &addr.sun_path) { d in cs.withUnsafeBytes { d.copyMemory(from: $0) } }
-    guard withUnsafePointer(to: &addr, { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }) == 0 else { close(fd); return -1 }
-    gHudFd = fd; return fd
+  }
+  if waitSocketMs > 0 { _ = pollUntil(timeoutMs: min(500, waitSocketMs), pollMs: 15, checkAbort: false) { access(gHudSocketPath, F_OK) == 0 ? okRes([:]) : nil } }
 }
 @discardableResult
-private func emitHudEvent(_ rawEvent: [String: Any], ctx: ClientContext, ensureRunning: Bool = false, waitSocketMs: Int = 0) -> Bool {
-    let cfg = readConfigCached(for: ctx); guard cfg.enabled else { return false }
-    if ensureRunning { ensureHudRunningIfEnabled(ctx, waitSocketMs: waitSocketMs) }
-    var ev = rawEvent; if cfg.mode == "quiet", ev["quiet"] == nil, (ev["event"] as? String) != "annotate" { ev["quiet"] = true }
-    guard let data = try? JSONSerialization.data(withJSONObject: ev), data.count <= 1400 else { return false }
-    gStateLock.lock(); defer { gStateLock.unlock() }
+func emitHudEvent(_ rawEvent: Dict, ctx: ClientContext, ensureRunning: Bool = false, waitSocketMs: Int = 0) -> Bool {
+  let cfg = readConfigCached(for: ctx)
+  guard cfg.enabled else { return false }
+  if ensureRunning { ensureHudRunningIfEnabled(ctx, waitSocketMs: waitSocketMs) }
+  var ev = rawEvent
+  if cfg.mode == "quiet", ev["quiet"] == nil, ev.s("event") != "annotate" { ev["quiet"] = true }
+  guard let data = try? JSONSerialization.data(withJSONObject: ev), data.count <= 1400 else { return false }
+  return withStateLock {
     for _ in 0..<2 {
-        let fd = connectHudSocketLocked(); guard fd >= 0 else { return false }
-        if data.withUnsafeBytes({ Darwin.send(fd, $0.baseAddress, $0.count, 0) }) > 0 { return true }
-        closeHudSocketLocked(); if access(gHudSocketPath, F_OK) != 0 { return false }
+      if gHudFd < 0 { gHudFd = openUnixSocket(gHudSocketPath, type: SOCK_DGRAM, bind: false, nonBlock: true).fd }
+      guard gHudFd >= 0 else { return false }
+      if data.withUnsafeBytes({ Darwin.send(gHudFd, $0.baseAddress, $0.count, 0) }) > 0 { return true }
+      close(gHudFd); gHudFd = -1
+      if access(gHudSocketPath, F_OK) != 0 { return false }
     }
     return false
+  }
+}
+func hudAct(_ action: String, _ title: String, _ detail: String? = nil, status: String = "active", quiet: Bool = true, ensure: Bool = true, ctx: ClientContext) {
+  emitHudEvent(dict(["event": "action", "action": action, "title": title, "detail": detail, "status": status, "quiet": quiet ? true : nil]), ctx: ctx, ensureRunning: ensure)
 }
 
-// MARK: - Multi-Agent Concurrency Scheduler (L0/L1/L2/L3)
-private struct LeaseSpec { let scope: String, pid: Int32, windowId: Int }
-private func leasesConflict(_ a: LeaseSpec, _ b: LeaseSpec) -> Bool {
-    if a.scope == "foreground" || b.scope == "foreground" { return a.scope == "foreground" && b.scope == "foreground" }
-    if a.scope == "app" && b.scope == "app" { return a.pid > 0 && a.pid == b.pid }
-    if a.scope == "window" && b.scope == "window" {
-        if a.windowId > 0 && b.windowId > 0 { return a.windowId == b.windowId }
-        return a.pid > 0 && a.pid == b.pid
+struct LeaseSpec { let scope: String, pid: Int32, windowId: Int }
+func leasesConflict(_ a: LeaseSpec, _ b: LeaseSpec) -> Bool {
+  if a.scope == "foreground" || b.scope == "foreground" { return a.scope == "foreground" && b.scope == "foreground" }
+  if a.scope == "app" && b.scope == "app" { return a.pid > 0 && a.pid == b.pid }
+  if a.scope == "window" && b.scope == "window" {
+    if a.windowId > 0 && b.windowId > 0 { return a.windowId == b.windowId }
+    if a.pid > 0 && b.pid > 0 { return a.pid == b.pid }
+    return a.windowId == 0 && b.windowId == 0 && a.pid == 0 && b.pid == 0
+  }
+  let (app, win) = a.scope == "app" ? (a, b) : (b, a)
+  guard app.scope == "app", win.scope == "window", app.pid > 0 else { return false }
+  return win.pid > 0 ? (app.pid == win.pid) : (win.windowId > 0)
+}
+struct CoordScope { var pids: Set<Int32> = [], hasFg = false, active = false }
+
+final class MultiAgentCoordinator {
+  static let shared = MultiAgentCoordinator()
+  private struct LeaseRec {
+    let leaseId: String, ownerClientId: String, scope: String, pid: Int32, windowId: Int, app: String, reason: String?
+    var expiresAt: CFAbsoluteTime
+    var spec: LeaseSpec { LeaseSpec(scope: scope, pid: pid, windowId: windowId) }
+    func toDict(_ now: CFAbsoluteTime, renewed: Bool? = nil) -> Dict {
+      dict(["ok": renewed != nil ? true : nil, "renewed": renewed, "leaseId": leaseId, "ownerClientId": ownerClientId, "scope": scope, "remainingMs": max(0, ir((expiresAt - now) * 1000)), "pid": pid > 0 ? Int(pid) : nil, "windowId": windowId > 0 ? windowId : nil, "app": app.isEmpty ? nil : app, "reason": (reason?.isEmpty == false) ? reason : nil])
     }
-    // One is "app", the other is "window": conflict iff they belong to the same PID
-    return a.pid > 0 && a.pid == b.pid
+  }
+  private struct PidLock { var owner: String? = nil, depth = 0, waitQ: [UInt64] = [] }
+  private typealias Restore = (app: Bool, cur: Bool, prevApp: NSRunningApplication?, prevCur: CGPoint?, expCur: CGPoint?)
+  private let cond = NSCondition()
+  private var nextTk: UInt64 = 1, clients: [String: (pid: Int32, label: String?, at: CFAbsoluteTime)] = [:], leases: [LeaseRec] = [], pidLocks: [Int32: PidLock] = [:], mutOps: [String: Int] = [:]
+  private var fgOwner: (cid: String, tok: String, depth: Int)? = nil, fgWaitQ: [UInt64] = [], fgBurst = false, fgSnapshotReady = false
+  private var fgSavedApp: NSRunningApplication? = nil, fgSavedCur: CGPoint? = nil, fgExpCur: CGPoint? = nil, fgRestApp = true, fgRestCur = true, fgHandoffs = 0
+  private var _lastInput: CFAbsoluteTime = 0, _lastAct: CFAbsoluteTime = nowT()
+
+  var lastAgentInputAt: CFAbsoluteTime { cond.sync { _lastInput } }
+  func recordAgentInput() { cond.sync { let t = nowT(); _lastInput = t; _lastAct = t } }
+  func touchActivity() { cond.sync { _lastAct = nowT() } }
+  func mutating(_ cid: String, _ d: Int) { cond.sync { let n = (mutOps[cid] ?? 0) + d; mutOps[cid] = n > 0 ? n : nil; _lastAct = nowT() } }
+  func registerClient(_ ctx: ClientContext) { cond.sync { clients[ctx.clientId] = (ctx.clientPid, ctx.env["MAC_CONTROL_AGENT_ID"], nowT()); _lastAct = nowT() } }
+  func updateExpectedCursor(_ pt: CGPoint, clientId: String) { cond.sync { if fgOwner?.cid == clientId { fgExpCur = pt } } }
+  private func resetFgLocked() { (fgBurst, fgSnapshotReady, fgSavedApp, fgSavedCur, fgExpCur, fgRestApp, fgRestCur) = (false, false, nil, nil, nil, true, true) }
+  private func clearPidLocked(_ p: Int32) { guard var s = pidLocks[p] else { return }; (s.owner, s.depth) = (nil, 0); pidLocks[p] = s.waitQ.isEmpty ? nil : s }
+  private func pruneLocked(_ now: CFAbsoluteTime) { leases.removeAll { $0.expiresAt <= now } }
+  private func conflictErr(_ b: LeaseRec, _ now: CFAbsoluteTime, _ msg: String) -> ToolRes {
+    errRes(msg, ["leaseConflict": true, "holderClientId": b.ownerClientId, "scope": b.scope, "remainingMs": max(0, ir((b.expiresAt - now) * 1000))])
+  }
+  private func waitCond<T>(_ dl: CFAbsoluteTime, cap: Double = 0.025, _ step: (CFAbsoluteTime) -> (done: Bool, val: T, wake: CFAbsoluteTime)) -> T {
+    while true {
+      let now = nowT(); pruneLocked(now)
+      let r = step(now)
+      if r.done { return r.val }
+      cond.wait(until: Date(timeIntervalSinceNow: min(cap, max(0.005, min(dl, r.wake) - now))))
+    }
+  }
+  func unregisterClient(_ cid: String) {
+    let restore: Restore? = cond.sync {
+      clients[cid] = nil; mutOps[cid] = nil; leases.removeAll { $0.ownerClientId == cid }
+      for (p, s) in pidLocks where s.owner == cid { clearPidLocked(p) }
+      var info: Restore? = nil
+      if fgOwner?.cid == cid {
+        fgOwner = nil; _lastInput = nowT()
+        if fgWaitQ.isEmpty || !fgSnapshotReady {
+          if fgWaitQ.isEmpty && fgSnapshotReady { info = (fgRestApp, fgRestCur, fgSavedApp, fgSavedCur, fgExpCur) }
+          resetFgLocked()
+        }
+      }
+      _lastAct = nowT(); cond.broadcast(); return info
+    }
+    if let r = restore { performHumanRestore(r) }
+  }
+  func acquireLease(clientId: String, scope: String, pid: Int32, windowId: Int, app: String, ttlSec: Double, waitMs: Int, reason: String?) -> ToolRes {
+    let spec = LeaseSpec(scope: scope, pid: pid, windowId: windowId), ttl = min(60.0, max(1.0, ttlSec)), dl = nowT() + Double(max(0, waitMs)) / 1000
+    return cond.sync {
+      waitCond(dl, cap: 0.03) { now in
+        if let i = leases.firstIndex(where: { $0.ownerClientId == clientId && $0.scope == scope && $0.pid == pid && $0.windowId == windowId }) {
+          leases[i].expiresAt = now + ttl; _lastAct = now; return (true, (true, leases[i].toDict(now, renewed: true), nil), dl)
+        }
+        let blks = leases.filter { $0.ownerClientId != clientId && leasesConflict($0.spec, spec) }
+        let fgB = (scope == "foreground" && fgOwner != nil && fgOwner!.cid != clientId) ? fgOwner!.cid : nil
+        let pidB = (scope != "foreground" && pid > 0 && pidLocks[pid]?.owner != nil && pidLocks[pid]?.owner != clientId) ? pidLocks[pid]?.owner : nil
+        if blks.isEmpty && fgB == nil && pidB == nil {
+          let rec = LeaseRec(leaseId: "ls-\(String(UUID().uuidString.prefix(8)).lowercased())", ownerClientId: clientId, scope: scope, pid: pid, windowId: windowId, app: app, reason: reason, expiresAt: now + ttl)
+          leases.append(rec); _lastAct = now; return (true, (true, rec.toDict(now, renewed: false), nil), dl)
+        }
+        if isAbortActive() { return (true, abortResult(), dl) }
+        if now >= dl {
+          let tgt = app.isEmpty ? scope : app
+          if let b = blks.first { return (true, conflictErr(b, now, "Target '\(tgt)' leased by \(b.ownerClientId)"), dl) }
+          return (true, errRes("Target '\(tgt)' busy (\(fgB ?? pidB ?? "unknown"))", ["busy": true, "leaseConflict": true, "holderClientId": fgB ?? pidB ?? "unknown", "scope": scope]), dl)
+        }
+        return (false, (false, [:], nil), blks.map(\.expiresAt).min() ?? dl)
+      }
+    }
+  }
+  func renewLease(clientId: String, leaseId: String, ttlSec: Double) -> ToolRes {
+    cond.sync {
+      let now = nowT(); pruneLocked(now)
+      guard let i = leases.firstIndex(where: { $0.leaseId == leaseId && $0.ownerClientId == clientId }) else { return errRes("Lease '\(leaseId)' not found or expired", ["leaseId": leaseId]) }
+      leases[i].expiresAt = now + min(60.0, max(1.0, ttlSec)); _lastAct = now; return (true, leases[i].toDict(now, renewed: true), nil)
+    }
+  }
+  func releaseLease(clientId: String, leaseId: String?, scope: String?, pid: Int32?, windowId: Int?) -> ToolRes {
+    cond.sync {
+      let now = nowT(); pruneLocked(now); let before = leases.count
+      leases.removeAll { r in
+        guard r.ownerClientId == clientId else { return false }
+        if let l = leaseId, !l.isEmpty { return r.leaseId == l }
+        return (scope.map { $0.isEmpty || r.scope == $0 } ?? true) && (pid.map { $0 <= 0 || r.pid == $0 } ?? true) && (windowId.map { $0 <= 0 || r.windowId == $0 } ?? true)
+      }
+      let rel = before - leases.count
+      if rel > 0 { cond.broadcast() }
+      _lastAct = now
+      return okRes(["releasedCount": rel, "remainingClientLeases": leases.filter { $0.ownerClientId == clientId }.count])
+    }
+  }
+  func listLeases(callerClientId: String) -> Dict {
+    cond.sync { let now = nowT(); pruneLocked(now); let items = leases.map { $0.toDict(now) }; return ["ok": true, "clientId": callerClientId, "count": items.count, "leases": items] }
+  }
+  func waitForNoConflictingLease(clientId: String, needsForeground: Bool, pids: [Int32], windowId: Int?, waitMs: Int) -> ToolRes? {
+    var checks: [LeaseSpec] = needsForeground ? [LeaseSpec(scope: "foreground", pid: 0, windowId: 0)] : []
+    let vp = pids.filter { $0 > 0 }
+    if let w = windowId, w > 0 { checks.append(LeaseSpec(scope: "window", pid: vp.first ?? 0, windowId: w)); checks += vp.dropFirst().map { LeaseSpec(scope: "app", pid: $0, windowId: 0) } }
+    else { checks += vp.map { LeaseSpec(scope: "app", pid: $0, windowId: 0) } }
+    if checks.isEmpty { return nil }
+    let dl = nowT() + Double(max(0, waitMs)) / 1000
+    return cond.sync {
+      waitCond(dl, cap: 0.05) { now in
+        guard let b = leases.first(where: { r in r.ownerClientId != clientId && checks.contains { leasesConflict(r.spec, $0) } }) else { return (true, nil, dl) }
+        if isAbortActive() { return (true, abortResult(), dl) }
+        if now >= dl { return (true, conflictErr(b, now, "Target leased by \(b.ownerClientId)"), dl) }
+        return (false, nil, b.expiresAt)
+      }
+    }
+  }
+  func acquireForeground(clientId: String, ctx: ClientContext?, restoreApp: Bool, restoreCursor: Bool, waitMs: Int, skipYield: Bool = false) -> (token: String?, handedOff: Bool, error: ToolRes?) {
+    let dl = nowT() + Double(max(0, waitMs)) / 1000
+    let st: (tok: String?, done: Bool, ho: Bool, err: ToolRes?) = cond.sync {
+      if let cur = fgOwner, cur.cid == clientId {
+        fgOwner = (cur.cid, cur.tok, cur.depth + 1); fgRestApp = fgRestApp && restoreApp; fgRestCur = fgRestCur || restoreCursor
+        return (cur.tok, true, false, nil)
+      }
+      let tk = nextTk; nextTk &+= 1; fgWaitQ.append(tk)
+      return waitCond(dl) { now in
+        if fgOwner == nil && fgWaitQ.first == tk {
+          fgWaitQ.removeFirst()
+          let tok = "fg-\(tk)", ho = fgBurst && fgSnapshotReady
+          fgOwner = (clientId, tok, 1); fgBurst = true; _lastAct = now
+          if ho { fgHandoffs += 1; fgRestApp = fgRestApp && restoreApp; fgRestCur = fgRestCur || restoreCursor; return (true, (tok, true, true, nil), dl) }
+          (fgSnapshotReady, fgRestApp, fgRestCur, fgExpCur) = (false, restoreApp, restoreCursor, nil)
+          return (true, (tok, false, false, nil), dl)
+        }
+        if isAbortActive() || now >= dl {
+          fgWaitQ.removeAll { $0 == tk }; cond.broadcast()
+          return (true, (nil, true, false, isAbortActive() ? abortResult() : errRes("Foreground lock timeout", ["busy": true, "lockLevel": "L2_foreground"])), dl)
+        }
+        return (false, (nil, false, false, nil), dl)
+      }
+    }
+    if st.done { return (st.tok, st.ho, st.err) }
+    guard let tok = st.tok else { return (nil, false, nil) }
+    if !skipYield, let c = ctx { politeYieldIfUserActive(c) }
+    if isAbortActive() { releaseForeground(clientId: clientId, token: tok, restoreOnEmpty: false, abortBeforeSnapshot: true); return (nil, false, abortResult()) }
+    let sa = frontApp, sc = CGEvent(source: nil)?.location
+    cond.sync { if fgOwner?.tok == tok { (fgSavedApp, fgSavedCur, fgSnapshotReady) = (sa, sc, true) } }
+    return (tok, false, nil)
+  }
+  @discardableResult
+  func releaseForeground(clientId: String, token: String?, restoreOnEmpty: Bool = true, abortBeforeSnapshot: Bool = false) -> Bool {
+    let (ok, restore): (Bool, Restore?) = cond.sync {
+      guard let cur = fgOwner, cur.cid == clientId, (token == nil || cur.tok == token) else { return (false, nil) }
+      if cur.depth > 1 { fgOwner = (cur.cid, cur.tok, cur.depth - 1); return (true, nil) }
+      fgOwner = nil; let t = nowT(); _lastInput = t; _lastAct = t
+      var info: Restore? = nil
+      if abortBeforeSnapshot || fgWaitQ.isEmpty {
+        if !abortBeforeSnapshot && restoreOnEmpty && fgSnapshotReady { info = (fgRestApp, fgRestCur, fgSavedApp, fgSavedCur, fgExpCur) }
+        resetFgLocked()
+      }
+      cond.broadcast(); return (true, info)
+    }
+    if let r = restore { performHumanRestore(r) }
+    return ok
+  }
+  private func performHumanRestore(_ r: Restore) {
+    if r.cur, let pt = r.prevCur, let cur = CGEvent(source: nil)?.location, !(r.expCur != nil && hypot(cur.x - r.expCur!.x, cur.y - r.expCur!.y) > 25) { CGWarpMouseCursorPosition(pt) }
+    if r.app, let pa = r.prevApp, !pa.isTerminated, frontApp?.processIdentifier != pa.processIdentifier { pa.activate(options: []) }
+    recordAgentInput()
+  }
+  func acquirePidLocks(clientId: String, pids: [Int32], waitMs: Int) -> (acquired: [Int32], error: ToolRes?) {
+    let sorted = Array(Set(pids.filter { $0 > 0 })).sorted()
+    if sorted.isEmpty { return ([], nil) }
+    let dl = nowT() + Double(max(0, waitMs)) / 1000
+    let (mode, held, preGot, toAcq): (Int, [Int32: Int], [Int32], [Int32]) = cond.sync {
+      let h = Dictionary(uniqueKeysWithValues: pidLocks.compactMap { $0.value.owner == clientId ? ($0.key, $0.value.depth) : nil })
+      let al = sorted.filter { h[$0] != nil }, nd = sorted.filter { h[$0] == nil }
+      if nd.isEmpty || nd.allSatisfy({ let s = pidLocks[$0]; return s == nil || (s!.owner == nil && s!.waitQ.isEmpty) }) {
+        for p in al { pidLocks[p]!.depth += 1 }
+        for p in nd { pidLocks[p] = PidLock(owner: clientId, depth: 1, waitQ: []) }
+        _lastAct = nowT(); return (0, h, sorted, [])
+      }
+      if h.isEmpty || nd[0] > (h.keys.max() ?? 0) { for p in al { pidLocks[p]!.depth += 1 }; return (1, h, al, nd) }
+      for p in h.keys { clearPidLocked(p) }
+      cond.broadcast()
+      return (2, h, [], Array(Set(h.keys).union(sorted)).sorted())
+    }
+    if mode == 0 { return (preGot, nil) }
+    var got = preGot
+    for p in toAcq {
+      let err: ToolRes? = cond.sync {
+        var st = pidLocks[p] ?? PidLock()
+        if st.owner == clientId { st.depth += 1; pidLocks[p] = st; return nil }
+        let tk = nextTk; nextTk &+= 1; st.waitQ.append(tk); pidLocks[p] = st
+        return waitCond(dl) { now in
+          var cur = pidLocks[p] ?? PidLock()
+          if cur.owner == nil && cur.waitQ.first == tk {
+            cur.waitQ.removeFirst(); (cur.owner, cur.depth) = (clientId, 1); pidLocks[p] = cur; _lastAct = now; return (true, nil, dl)
+          }
+          if isAbortActive() || now >= dl {
+            cur.waitQ.removeAll { $0 == tk }
+            pidLocks[p] = (cur.owner == nil && cur.waitQ.isEmpty) ? nil : cur; cond.broadcast()
+            return (true, isAbortActive() ? abortResult() : errRes("PID \(p) lock timeout", ["busy": true, "lockLevel": "L1_pid", "pid": Int(p)]), dl)
+          }
+          return (false, nil, dl)
+        }
+      }
+      if let e = err { releasePidLocks(clientId: clientId, pids: got); return ([], e) }
+      got.append(p)
+    }
+    if mode == 2 {
+      let req = Set(sorted)
+      cond.sync { for p in toAcq { if var s = pidLocks[p], s.owner == clientId { s.depth = (held[p] ?? 0) + (req.contains(p) ? 1 : 0); pidLocks[p] = s } } }
+      return (sorted, nil)
+    }
+    return (got, nil)
+  }
+  func releasePidLocks(clientId: String, pids: [Int32]) {
+    if pids.isEmpty { return }
+    cond.sync {
+      for p in pids.reversed() {
+        guard var s = pidLocks[p], s.owner == clientId else { continue }
+        if s.depth > 1 { s.depth -= 1; pidLocks[p] = s } else { clearPidLocked(p) }
+      }
+      cond.broadcast()
+    }
+  }
+  func brokerMetrics() -> (clients: Int, mutOps: Int, activeFg: Bool, fgQ: Int, leases: Int, pidLocks: Int, handoffs: Int, idleSec: Double, inputAgeMs: Int) {
+    cond.sync {
+      let now = nowT(); pruneLocked(now)
+      return (clients.count, mutOps.values.reduce(0, +), fgOwner != nil, fgWaitQ.count, leases.count, pidLocks.values.filter { $0.owner != nil }.count, fgHandoffs, max(0, now - _lastAct), _lastInput > 0 ? max(0, ir((now - _lastInput) * 1000)) : -1)
+    }
+  }
+  func metricsDict(clientId: String, extra: Dict = [:]) -> Dict {
+    let m = brokerMetrics()
+    return merge(["ok": true, "brokerPid": Int(getpid()), "clientId": clientId, "connectedClients": m.clients, "activeMutatingOps": m.mutOps, "activeForeground": m.activeFg, "foregroundQueueDepth": m.fgQ, "activeLeases": m.leases, "activePidLocks": m.pidLocks, "foregroundHandoffCount": m.handoffs, "lastAgentInputAgeMs": m.inputAgeMs], extra)
+  }
+}
+let gCoordinator = MultiAgentCoordinator.shared
+
+func withCoordination(ctx: ClientContext, scope: CoordScope, pids: [Int32], windowId: Int? = nil, fg: Bool = false, restoreApp: Bool = true, restoreCursor: Bool = true, body: (CoordScope) -> ToolRes) -> ToolRes {
+  let needPids = Array(Set(pids.filter { $0 > 0 && !scope.pids.contains($0) })).sorted(), needFg = fg && !scope.hasFg
+  if needPids.isEmpty && !needFg && scope.active { return body(scope) }
+  if (needFg || !needPids.isEmpty), let blk = gCoordinator.waitForNoConflictingLease(clientId: ctx.clientId, needsForeground: needFg, pids: needPids, windowId: windowId, waitMs: ctx.lockTimeoutMs) { return blk }
+  var fgTok: String? = nil, gotPids: [Int32] = []
+  if needFg {
+    let fr = gCoordinator.acquireForeground(clientId: ctx.clientId, ctx: ctx, restoreApp: restoreApp, restoreCursor: restoreCursor, waitMs: ctx.lockTimeoutMs)
+    if let e = fr.error { return e }
+    fgTok = fr.token
+  }
+  defer { if let t = fgTok { gCoordinator.releaseForeground(clientId: ctx.clientId, token: t, restoreOnEmpty: restoreApp || restoreCursor) } }
+  if !needPids.isEmpty {
+    let pr = gCoordinator.acquirePidLocks(clientId: ctx.clientId, pids: needPids, waitMs: ctx.lockTimeoutMs)
+    if let e = pr.error { return e }
+    gotPids = pr.acquired
+  }
+  defer { gCoordinator.releasePidLocks(clientId: ctx.clientId, pids: gotPids) }
+  let didBegin = !scope.active
+  if didBegin { gCoordinator.mutating(ctx.clientId, 1) }
+  defer { if didBegin { gCoordinator.mutating(ctx.clientId, -1) } }
+  var next = scope; next.pids.formUnion(gotPids); if needFg { next.hasFg = true }; next.active = true
+  return body(next)
 }
 
-private final class MultiAgentCoordinator {
-    static let shared = MultiAgentCoordinator()
-    private struct LeaseRecord {
-        let leaseId: String, ownerClientId: String, scope: String, pid: Int32, windowId: Int, app: String, reason: String?
-        let acquiredAt: CFAbsoluteTime; var expiresAt: CFAbsoluteTime
-        var spec: LeaseSpec { LeaseSpec(scope: scope, pid: pid, windowId: windowId) }
-        func toDict(now: CFAbsoluteTime) -> [String: Any] {
-            var d: [String: Any] = ["leaseId": leaseId, "ownerClientId": ownerClientId, "scope": scope, "remainingMs": max(0, Int(round((expiresAt - now) * 1000)))]
-            if pid > 0 { d["pid"] = Int(pid) }; if windowId > 0 { d["windowId"] = windowId }
-            if !app.isEmpty { d["app"] = app }; if let r = reason, !r.isEmpty { d["reason"] = r }
-            return d
-        }
-    }
-    private struct PidLockState { var ownerClientId: String? = nil, depth = 0, waitQueue: [UInt64] = [] }
-
-    private let cond = NSCondition()
-    private var nextTicket: UInt64 = 1
-    private var clients: [String: (pid: Int32, label: String?, connectedAt: CFAbsoluteTime)] = [:]
-    private var leases: [LeaseRecord] = []
-    private var pidLocks: [Int32: PidLockState] = [:]
-    private var clientMutatingOps: [String: Int] = [:]
-    private var fgOwner: (clientId: String, token: String, depth: Int)? = nil
-    private var fgWaitQueue: [UInt64] = []
-    private var fgBurstActive = false
-    private var fgSavedApp: NSRunningApplication? = nil
-    private var fgSavedCursor: CGPoint? = nil
-    private var fgShouldRestoreApp = true
-    private var fgShouldRestoreCursor = true
-    private var fgExpectedCursor: CGPoint? = nil
-    private var fgHandoffCount = 0
-    private var _lastAgentInputAt: CFAbsoluteTime = 0
-    private var _lastActivityAt: CFAbsoluteTime = CFAbsoluteTimeGetCurrent()
-
-    var lastAgentInputAt: CFAbsoluteTime { cond.lock(); defer { cond.unlock() }; return _lastAgentInputAt }
-    func recordAgentInput() { cond.lock(); let now = CFAbsoluteTimeGetCurrent(); _lastAgentInputAt = now; _lastActivityAt = now; cond.unlock() }
-    func touchActivity() { cond.lock(); _lastActivityAt = CFAbsoluteTimeGetCurrent(); cond.unlock() }
-    func beginMutatingOp(clientId: String) { cond.lock(); clientMutatingOps[clientId, default: 0] += 1; _lastActivityAt = CFAbsoluteTimeGetCurrent(); cond.unlock() }
-    func endMutatingOp(clientId: String) {
-        cond.lock()
-        let next = (clientMutatingOps[clientId] ?? 0) - 1
-        if next > 0 { clientMutatingOps[clientId] = next } else { clientMutatingOps.removeValue(forKey: clientId) }
-        _lastActivityAt = CFAbsoluteTimeGetCurrent()
-        cond.unlock()
-    }
-
-    func registerClient(_ ctx: ClientContext) {
-        cond.lock(); clients[ctx.clientId] = (ctx.clientPid, ctx.agentLabel, CFAbsoluteTimeGetCurrent()); _lastActivityAt = CFAbsoluteTimeGetCurrent(); cond.unlock()
-    }
-    func unregisterClient(_ clientId: String) {
-        var restoreInfo: (restoreApp: Bool, restoreCursor: Bool, app: NSRunningApplication?, cursor: CGPoint?, expCursor: CGPoint?)? = nil
-        cond.lock()
-        clients.removeValue(forKey: clientId)
-        clientMutatingOps.removeValue(forKey: clientId)
-        leases.removeAll { $0.ownerClientId == clientId }
-        for (pid, var st) in pidLocks where st.ownerClientId == clientId {
-            st.ownerClientId = nil; st.depth = 0
-            if st.waitQueue.isEmpty { pidLocks.removeValue(forKey: pid) } else { pidLocks[pid] = st }
-        }
-        if let cur = fgOwner, cur.clientId == clientId {
-            fgOwner = nil; _lastAgentInputAt = CFAbsoluteTimeGetCurrent()
-            if fgWaitQueue.isEmpty {
-                restoreInfo = (fgShouldRestoreApp, fgShouldRestoreCursor, fgSavedApp, fgSavedCursor, fgExpectedCursor)
-                fgBurstActive = false; fgSavedApp = nil; fgSavedCursor = nil; fgExpectedCursor = nil
-                fgShouldRestoreApp = true; fgShouldRestoreCursor = true
-            }
-        }
-        _lastActivityAt = CFAbsoluteTimeGetCurrent()
-        cond.broadcast(); cond.unlock()
-        if let r = restoreInfo { performHumanRestore(r) }
-    }
-
-    private func pruneExpiredLeasesLocked(_ now: CFAbsoluteTime) -> Bool {
-        let before = leases.count; leases.removeAll { $0.expiresAt <= now }; return leases.count != before
-    }
-
-    // L3 Explicit Short-TTL Lease API
-    func acquireLease(clientId: String, scope: String, pid: Int32, windowId: Int, app: String, ttlSec: Double, waitMs: Int, reason: String?) -> (ok: Bool, info: [String: Any], error: String?) {
-        let spec = LeaseSpec(scope: scope, pid: pid, windowId: windowId)
-        let ttl = min(60.0, max(1.0, ttlSec)), dl = CFAbsoluteTimeGetCurrent() + Double(max(0, waitMs)) / 1000.0
-        cond.lock(); defer { cond.unlock() }
-        while true {
-            let now = CFAbsoluteTimeGetCurrent(); _ = pruneExpiredLeasesLocked(now)
-            if let idx = leases.firstIndex(where: { $0.ownerClientId == clientId && $0.scope == scope && $0.pid == pid && $0.windowId == windowId }) {
-                leases[idx].expiresAt = now + ttl; _lastActivityAt = now
-                var info = leases[idx].toDict(now: now); info["ok"] = true; info["renewed"] = true
-                return (true, info, nil)
-            }
-            let blockers = leases.filter { $0.ownerClientId != clientId && leasesConflict($0.spec, spec) }
-            // Also wait for any active conflicting L2 foreground or L1 PID op owned by another agent to drain
-            let activeFgBlocker: String? = (scope == "foreground" && fgOwner != nil && fgOwner!.clientId != clientId) ? fgOwner!.clientId : nil
-            let activePidBlocker: String? = (scope != "foreground" && pid > 0 && pidLocks[pid]?.ownerClientId != nil && pidLocks[pid]?.ownerClientId != clientId) ? pidLocks[pid]?.ownerClientId : nil
-            if blockers.isEmpty && activeFgBlocker == nil && activePidBlocker == nil {
-                let lid = "ls-\(String(UUID().uuidString.prefix(8)).lowercased())"
-                let rec = LeaseRecord(leaseId: lid, ownerClientId: clientId, scope: scope, pid: pid, windowId: windowId, app: app, reason: reason, acquiredAt: now, expiresAt: now + ttl)
-                leases.append(rec); _lastActivityAt = now
-                var info = rec.toDict(now: now); info["ok"] = true; info["renewed"] = false
-                return (true, info, nil)
-            }
-            if isAbortActive() { return (false, ["ok": false, "aborted": true], "Aborted by user double-Esc kill switch while waiting for lease") }
-            if now >= dl {
-                if let b = blockers.first {
-                    return (false, ["ok": false, "leaseConflict": true, "holderClientId": b.ownerClientId, "scope": b.scope, "remainingMs": max(0, Int(round((b.expiresAt - now) * 1000)))],
-                            "Target '\(app.isEmpty ? scope : app)' is currently leased by another agent (\(b.ownerClientId))")
-                }
-                let holder = activeFgBlocker ?? activePidBlocker ?? "unknown"
-                return (false, ["ok": false, "busy": true, "leaseConflict": true, "holderClientId": holder, "scope": scope],
-                        "Target '\(app.isEmpty ? scope : app)' is currently busy with another agent (\(holder))")
-            }
-            let nextExp = blockers.map(\.expiresAt).min() ?? dl
-            cond.wait(until: Date(timeIntervalSinceNow: min(0.03, max(0.005, min(dl, nextExp) - now))))
-        }
-    }
-
-    func renewLease(clientId: String, leaseId: String, ttlSec: Double) -> (ok: Bool, info: [String: Any], error: String?) {
-        let ttl = min(60.0, max(1.0, ttlSec)); cond.lock(); defer { cond.unlock() }
-        let now = CFAbsoluteTimeGetCurrent(); _ = pruneExpiredLeasesLocked(now)
-        guard let idx = leases.firstIndex(where: { $0.leaseId == leaseId && $0.ownerClientId == clientId }) else {
-            return (false, ["ok": false, "leaseId": leaseId], "Lease '\(leaseId)' not found or expired")
-        }
-        leases[idx].expiresAt = now + ttl; _lastActivityAt = now
-        var info = leases[idx].toDict(now: now); info["ok"] = true; info["renewed"] = true
-        return (true, info, nil)
-    }
-
-    func releaseLease(clientId: String, leaseId: String?, scope: String?, pid: Int32?, windowId: Int?) -> (ok: Bool, info: [String: Any], error: String?) {
-        cond.lock(); defer { cond.unlock() }
-        let now = CFAbsoluteTimeGetCurrent(); _ = pruneExpiredLeasesLocked(now)
-        let before = leases.count
-        leases.removeAll { rec in
-            guard rec.ownerClientId == clientId else { return false }
-            if let lid = leaseId, !lid.isEmpty { return rec.leaseId == lid }
-            if let sc = scope, !sc.isEmpty, rec.scope != sc { return false }
-            if let p = pid, p > 0, rec.pid != p { return false }
-            if let w = windowId, w > 0, rec.windowId != w { return false }
-            return true
-        }
-        let released = before - leases.count
-        if released > 0 { cond.broadcast() }
-        _lastActivityAt = now
-        return (true, ["ok": true, "releasedCount": released, "remainingClientLeases": leases.filter { $0.ownerClientId == clientId }.count], nil)
-    }
-
-    func listLeases(callerClientId: String) -> [String: Any] {
-        cond.lock(); defer { cond.unlock() }
-        let now = CFAbsoluteTimeGetCurrent(); _ = pruneExpiredLeasesLocked(now)
-        let items = leases.map { $0.toDict(now: now) }
-        return ["ok": true, "clientId": callerClientId, "count": items.count, "leases": items]
-    }
-
-    func waitForNoConflictingLease(clientId: String, needsForeground: Bool, pids: [Int32], windowId: Int?, waitMs: Int) -> ToolRes? {
-        var checks: [LeaseSpec] = []
-        if needsForeground { checks.append(LeaseSpec(scope: "foreground", pid: 0, windowId: 0)) }
-        if let wid = windowId, wid > 0, let p = pids.first { checks.append(LeaseSpec(scope: "window", pid: p, windowId: wid)) }
-        else { for p in pids where p > 0 { checks.append(LeaseSpec(scope: "app", pid: p, windowId: 0)) } }
-        if checks.isEmpty { return nil }
-        let dl = CFAbsoluteTimeGetCurrent() + Double(max(0, waitMs)) / 1000.0
-        cond.lock(); defer { cond.unlock() }
-        while true {
-            let now = CFAbsoluteTimeGetCurrent(); _ = pruneExpiredLeasesLocked(now)
-            let blocker = leases.first { rec in rec.ownerClientId != clientId && checks.contains { leasesConflict(rec.spec, $0) } }
-            if blocker == nil { return nil }
-            if isAbortActive() { return abortResult() }
-            if now >= dl, let b = blocker {
-                return (false, ["ok": false, "leaseConflict": true, "holderClientId": b.ownerClientId, "scope": b.scope, "remainingMs": max(0, Int(round((b.expiresAt - now) * 1000)))],
-                        "Target is leased by another agent (\(b.ownerClientId)); wait or retry after release")
-            }
-            let nextExp = blocker?.expiresAt ?? dl
-            cond.wait(until: Date(timeIntervalSinceNow: min(0.05, max(0.005, min(dl, nextExp) - now))))
-        }
-    }
-
-    // L2 Foreground Micro-Transaction Lease (FIFO + Queue Handoff Optimization)
-    func acquireForeground(clientId: String, ctx: ClientContext?, restoreApp: Bool, restoreCursor: Bool, waitMs: Int, skipYield: Bool = false) -> (token: String?, handedOff: Bool, error: ToolRes?) {
-        let dl = CFAbsoluteTimeGetCurrent() + Double(max(0, waitMs)) / 1000.0
-        cond.lock()
-        if let cur = fgOwner, cur.clientId == clientId {
-            fgOwner = (cur.clientId, cur.token, cur.depth + 1)
-            fgShouldRestoreApp = fgShouldRestoreApp && restoreApp
-            fgShouldRestoreCursor = fgShouldRestoreCursor || restoreCursor
-            cond.unlock(); return (cur.token, false, nil)
-        }
-        let ticket = nextTicket; nextTicket &+= 1; fgWaitQueue.append(ticket)
-        while fgOwner != nil || fgWaitQueue.first != ticket {
-            let now = CFAbsoluteTimeGetCurrent()
-            if isAbortActive() { fgWaitQueue.removeAll { $0 == ticket }; cond.broadcast(); cond.unlock(); return (nil, false, abortResult()) }
-            if now >= dl { fgWaitQueue.removeAll { $0 == ticket }; cond.broadcast(); cond.unlock(); return (nil, false, (false, ["ok": false, "busy": true, "lockLevel": "L2_foreground"], "Timed out waiting for foreground transaction lease")) }
-            cond.wait(until: Date(timeIntervalSinceNow: min(0.025, max(0.005, dl - now))))
-        }
-        fgWaitQueue.removeFirst()
-        let tok = "fg-\(ticket)"
-        let wasBurstActive = fgBurstActive
-        fgOwner = (clientId, tok, 1)
-        fgBurstActive = true
-        if wasBurstActive {
-            fgHandoffCount += 1
-            fgShouldRestoreApp = fgShouldRestoreApp && restoreApp
-            fgShouldRestoreCursor = fgShouldRestoreCursor || restoreCursor
-            _lastActivityAt = CFAbsoluteTimeGetCurrent()
-            cond.unlock()
-            return (tok, true, nil)
-        }
-        // Transitioning idle -> busy: yield politely to human (once per burst), then snapshot human focus & cursor
-        fgShouldRestoreApp = restoreApp; fgShouldRestoreCursor = restoreCursor; fgExpectedCursor = nil
-        _lastActivityAt = CFAbsoluteTimeGetCurrent()
-        cond.unlock()
-
-        if !skipYield, let c = ctx { politeYieldIfUserActive(c) }
-        if isAbortActive() {
-            releaseForeground(clientId: clientId, token: tok, restoreOnEmpty: false)
-            return (nil, false, abortResult())
-        }
-        let snapApp = NSWorkspace.shared.frontmostApplication
-        let snapCursor = CGEvent(source: nil)?.location
-        cond.lock()
-        if fgOwner?.token == tok { fgSavedApp = snapApp; fgSavedCursor = snapCursor }
-        cond.unlock()
-        return (tok, false, nil)
-    }
-
-    func updateExpectedCursor(_ pt: CGPoint, clientId: String) {
-        cond.lock(); if fgOwner?.clientId == clientId { fgExpectedCursor = pt }; cond.unlock()
-    }
-
-    @discardableResult
-    func releaseForeground(clientId: String, token: String?, restoreOnEmpty: Bool = true) -> Bool {
-        var restoreInfo: (restoreApp: Bool, restoreCursor: Bool, app: NSRunningApplication?, cursor: CGPoint?, expCursor: CGPoint?)? = nil
-        cond.lock()
-        guard let cur = fgOwner, cur.clientId == clientId, (token == nil || cur.token == token) else { cond.unlock(); return false }
-        if cur.depth > 1 { fgOwner = (cur.clientId, cur.token, cur.depth - 1); cond.unlock(); return true }
-        fgOwner = nil
-        let now = CFAbsoluteTimeGetCurrent(); _lastAgentInputAt = now; _lastActivityAt = now
-        if fgWaitQueue.isEmpty {
-            if restoreOnEmpty { restoreInfo = (fgShouldRestoreApp, fgShouldRestoreCursor, fgSavedApp, fgSavedCursor, fgExpectedCursor) }
-            fgBurstActive = false; fgSavedApp = nil; fgSavedCursor = nil; fgExpectedCursor = nil
-            fgShouldRestoreApp = true; fgShouldRestoreCursor = true
-        }
-        cond.broadcast(); cond.unlock()
-        if let r = restoreInfo { performHumanRestore(r) }
-        return true
-    }
-
-    private func performHumanRestore(_ r: (restoreApp: Bool, restoreCursor: Bool, app: NSRunningApplication?, cursor: CGPoint?, expCursor: CGPoint?)) {
-        if r.restoreCursor, let pt = r.cursor {
-            let cur = CGEvent(source: nil)?.location
-            if !(r.expCursor != nil && cur != nil && hypot(cur!.x - r.expCursor!.x, cur!.y - r.expCursor!.y) > 25) {
-                CGWarpMouseCursorPosition(pt)
-            }
-        }
-        if r.restoreApp, let pa = r.app, !pa.isTerminated, NSWorkspace.shared.frontmostApplication?.processIdentifier != pa.processIdentifier {
-            pa.activate(options: [])
-        }
-        recordAgentInput()
-    }
-
-    // L1 Per-PID FIFO Resource Lock (sorted multi-PID acquisition -> deadlock-free)
-    func acquirePidLocks(clientId: String, pids: [Int32], waitMs: Int) -> (acquired: [Int32], error: ToolRes?) {
-        let sorted = Array(Set(pids.filter { $0 > 0 })).sorted()
-        if sorted.isEmpty { return ([], nil) }
-        var held: [Int32] = []
-        let dl = CFAbsoluteTimeGetCurrent() + Double(max(0, waitMs)) / 1000.0
-        for pid in sorted {
-            if let err = acquireSinglePidLock(clientId: clientId, pid: pid, deadline: dl) {
-                releasePidLocks(clientId: clientId, pids: held)
-                return ([], err)
-            }
-            held.append(pid)
-        }
-        return (held, nil)
-    }
-
-    private func acquireSinglePidLock(clientId: String, pid: Int32, deadline: CFAbsoluteTime) -> ToolRes? {
-        cond.lock(); defer { cond.unlock() }
-        var st = pidLocks[pid] ?? PidLockState()
-        if st.ownerClientId == clientId { st.depth += 1; pidLocks[pid] = st; return nil }
-        let ticket = nextTicket; nextTicket &+= 1; st.waitQueue.append(ticket); pidLocks[pid] = st
-        while true {
-            let cur = pidLocks[pid] ?? PidLockState()
-            if cur.ownerClientId == nil && cur.waitQueue.first == ticket {
-                var next = cur; next.waitQueue.removeFirst(); next.ownerClientId = clientId; next.depth = 1
-                pidLocks[pid] = next; _lastActivityAt = CFAbsoluteTimeGetCurrent(); return nil
-            }
-            let now = CFAbsoluteTimeGetCurrent()
-            if isAbortActive() {
-                var next = cur; next.waitQueue.removeAll { $0 == ticket }
-                if next.ownerClientId == nil && next.waitQueue.isEmpty { pidLocks.removeValue(forKey: pid) } else { pidLocks[pid] = next }
-                cond.broadcast(); return abortResult()
-            }
-            if now >= deadline {
-                var next = cur; next.waitQueue.removeAll { $0 == ticket }
-                if next.ownerClientId == nil && next.waitQueue.isEmpty { pidLocks.removeValue(forKey: pid) } else { pidLocks[pid] = next }
-                cond.broadcast()
-                return (false, ["ok": false, "busy": true, "lockLevel": "L1_pid", "pid": Int(pid)], "Timed out waiting for app/PID \(pid) background lock")
-            }
-            cond.wait(until: Date(timeIntervalSinceNow: min(0.025, max(0.005, deadline - now))))
-        }
-    }
-
-    func releasePidLocks(clientId: String, pids: [Int32]) {
-        if pids.isEmpty { return }
-        cond.lock()
-        for pid in pids.reversed() {
-            guard var st = pidLocks[pid], st.ownerClientId == clientId else { continue }
-            if st.depth > 1 { st.depth -= 1; pidLocks[pid] = st }
-            else {
-                st.ownerClientId = nil; st.depth = 0
-                if st.waitQueue.isEmpty { pidLocks.removeValue(forKey: pid) } else { pidLocks[pid] = st }
-            }
-        }
-        cond.broadcast(); cond.unlock()
-    }
-
-    func brokerMetrics() -> (connectedClients: Int, activeMutatingOps: Int, activeForeground: Bool, fgQueueDepth: Int, activeLeases: Int, activePidLocks: Int, fgHandoffCount: Int, idleForSec: Double, lastAgentInputAgeMs: Int) {
-        cond.lock(); defer { cond.unlock() }
-        let now = CFAbsoluteTimeGetCurrent(); _ = pruneExpiredLeasesLocked(now)
-        let inputAgeMs = _lastAgentInputAt > 0 ? max(0, Int(round((now - _lastAgentInputAt) * 1000))) : -1
-        let activeOps = clientMutatingOps.values.reduce(0, +)
-        return (clients.count, activeOps, fgOwner != nil, fgWaitQueue.count, leases.count, pidLocks.filter { $0.value.ownerClientId != nil }.count, fgHandoffCount, max(0, now - _lastActivityAt), inputAgeMs)
-    }
-}
-private let gCoordinator = MultiAgentCoordinator.shared
-
-// MARK: - Window & Process Helpers
 struct WindowRecord {
-    let windowId: Int, pid: Int32, app: String, title: String, bounds: CGRect, layer: Int, isOnScreen: Bool
-    var boundsDict: [String: Int] { ["x": Int(round(bounds.origin.x)), "y": Int(round(bounds.origin.y)), "width": Int(round(bounds.width)), "height": Int(round(bounds.height))] }
+  let windowId: Int, pid: Int32, app: String, title: String, bounds: CGRect, layer: Int, isOnScreen: Bool
+  var boundsDict: [String: Int] { ["x": ir(bounds.origin.x), "y": ir(bounds.origin.y), "width": ir(bounds.width), "height": ir(bounds.height)] }
 }
-private func msSince(_ t: CFAbsoluteTime) -> Int { Int(round((CFAbsoluteTimeGetCurrent() - t) * 1000)) }
-private func parseWindowDict(_ item: [String: Any], needle: String = "") -> WindowRecord? {
-    let layer = (item[kCGWindowLayer as String] as? NSNumber)?.intValue ?? 0, wid = (item[kCGWindowNumber as String] as? NSNumber)?.intValue ?? 0, pid = (item[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value ?? 0
-    guard layer == 0, wid > 0, pid > 0, let owner = item[kCGWindowOwnerName as String] as? String, !owner.isEmpty, let b = item[kCGWindowBounds as String] as? [String: Any] else { return nil }
-    let rect = CGRect(x: b.dbl("X") ?? 0, y: b.dbl("Y") ?? 0, width: b.dbl("Width") ?? 0, height: b.dbl("Height") ?? 0)
-    guard rect.width > 1, rect.height > 1 else { return nil }
-    let title = (item[kCGWindowName as String] as? String) ?? ""
-    if !needle.isEmpty && !owner.lowercased().contains(needle) && !title.lowercased().contains(needle) { return nil }
-    return WindowRecord(windowId: wid, pid: pid, app: owner, title: title, bounds: rect, layer: layer, isOnScreen: (item[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true)
+struct CapTarget {
+  let rec: WindowRecord?, wid: Int?, disp: Int, reg: Dict?
+  var key: String { wid.map { "win:\($0)" } ?? "disp:\(disp)" }
+  var origin: CGPoint { rec?.bounds.origin ?? displayInfo(disp)?.bounds.origin ?? .zero }
 }
-private let _ghostWindowApps: Set<String> = ["cursoruiviewservice","autofill","自动填充","open and save panel service","loginwindow","window server","dock","control center","控制中心","notification center","通知中心","wallpaper","spotlight","聚焦"]
-private func isGhostWindow(_ w: WindowRecord) -> Bool {
-    let low = w.app.lowercased()
-    if w.bounds.height <= 36 && (w.bounds.width >= 600 || w.bounds.origin.y <= 2) { return true }
-    if _ghostWindowApps.contains(low) && w.title.isEmpty { return true }
-    if w.title.isEmpty && w.bounds.width < 80 && w.bounds.height < 80 { return true }
-    if w.title.isEmpty && Int(round(w.bounds.origin.x)) == 0 && Int(round(w.bounds.width)) == 500 && Int(round(w.bounds.height)) == 500 { return true }
-    return false
+let _ghostApps: Set<String> = ["cursoruiviewservice", "autofill", "自动填充", "open and save panel service", "loginwindow", "window server", "dock", "control center", "控制中心", "notification center", "通知中心", "wallpaper", "spotlight", "聚焦"]
+func parseWindowDict(_ item: Dict, needle: String = "") -> WindowRecord? {
+  let layer = item.int(kCGWindowLayer as String) ?? 0, wid = item.int(kCGWindowNumber as String) ?? 0, pid = item.i32(kCGWindowOwnerPID as String) ?? 0
+  guard layer == 0, wid > 0, pid > 0, let owner = item.s(kCGWindowOwnerName as String), !owner.isEmpty, let b = item.dict(kCGWindowBounds as String) else { return nil }
+  let rect = CGRect(x: b.dbl("X") ?? 0, y: b.dbl("Y") ?? 0, width: b.dbl("Width") ?? 0, height: b.dbl("Height") ?? 0), title = item.s(kCGWindowName as String) ?? ""
+  guard rect.width > 1, rect.height > 1, needle.isEmpty || owner.lowercased().contains(needle) || title.lowercased().contains(needle) else { return nil }
+  return WindowRecord(windowId: wid, pid: pid, app: owner, title: title, bounds: rect, layer: layer, isOnScreen: (item[kCGWindowIsOnscreen as String] as? NSNumber)?.boolValue ?? true)
 }
-private func listAppWindows(appFilter: String? = nil, onScreenOnly: Bool = true, includeAll: Bool = false) -> [WindowRecord] {
-    let now = CFAbsoluteTimeGetCurrent()
-    gStateLock.lock()
-    let cached = gWinListCache[onScreenOnly].flatMap { (now - $0.at) < 0.05 ? $0.records : nil }
-    gStateLock.unlock()
-    let allParsed: [WindowRecord]
-    if let hit = cached {
-        allParsed = hit
-    } else {
-        let raw = CGWindowListCopyWindowInfo(onScreenOnly ? [.optionOnScreenOnly, .excludeDesktopElements] : [.excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? []
-        allParsed = raw.compactMap { parseWindowDict($0) }
-        gStateLock.lock(); gWinListCache[onScreenOnly] = (now, allParsed); gStateLock.unlock()
-    }
-    let needle = appFilter?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? ""
-    let parsed = needle.isEmpty ? allParsed : allParsed.filter { $0.app.lowercased().contains(needle) || $0.title.lowercased().contains(needle) }
-    if includeAll { return parsed }
-    let kept = parsed.filter { !isGhostWindow($0) }
-    return kept.isEmpty && !needle.isEmpty ? parsed : kept
+func isGhostWindow(_ w: WindowRecord) -> Bool {
+  (w.bounds.height <= 36 && (w.bounds.width >= 600 || w.bounds.origin.y <= 2)) || (_ghostApps.contains(w.app.lowercased()) && w.title.isEmpty)
+    || (w.title.isEmpty && ((w.bounds.width < 80 && w.bounds.height < 80) || (ir(w.bounds.origin.x) == 0 && ir(w.bounds.width) == 500 && ir(w.bounds.height) == 500)))
 }
-private func resolveRunningPid(appName: String?, explicitPid: Int32?) -> (pid: Int32, app: String)? {
-    if let p = explicitPid, p > 0 { return (p, NSRunningApplication(processIdentifier: p)?.localizedName ?? "pid:\(p)") }
-    guard let raw = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else { return nil }
-    let n = raw.lowercased(), apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited || $0.localizedName != nil }
-    if let m = apps.first(where: { ($0.localizedName ?? "").lowercased() == n || ($0.bundleIdentifier ?? "").lowercased() == n }) ?? apps.first(where: { ($0.localizedName ?? "").lowercased().contains(n) || ($0.bundleIdentifier ?? "").lowercased().contains(n) }) {
-        return (m.processIdentifier, m.localizedName ?? raw)
-    }
-    return listAppWindows(appFilter: raw, onScreenOnly: false).first.map { ($0.pid, $0.app) }
+func listAppWindows(appFilter: String? = nil, onScreenOnly: Bool = true, includeAll: Bool = false) -> [WindowRecord] {
+  let now = nowT(), all: [WindowRecord] = withStateLock { gWinListCache[onScreenOnly].flatMap { (now - $0.at) < 0.05 ? $0.records : nil } } ?? {
+    let p = (CGWindowListCopyWindowInfo(onScreenOnly ? [.optionOnScreenOnly, .excludeDesktopElements] : [.excludeDesktopElements], kCGNullWindowID) as? [Dict] ?? []).compactMap { parseWindowDict($0) }
+    withStateLock { gWinListCache[onScreenOnly] = (now, p) }; return p
+  }()
+  let n = appFilter?.trimmed.lowercased() ?? "", parsed = n.isEmpty ? all : all.filter { $0.app.lowercased().contains(n) || $0.title.lowercased().contains(n) }
+  if includeAll { return parsed }
+  let kept = parsed.filter { !isGhostWindow($0) }
+  return kept.isEmpty && !n.isEmpty ? parsed : kept
 }
-private func pickMainWindow(_ matches: [WindowRecord]) -> WindowRecord? {
-    let real = matches.filter { $0.bounds.width >= 100 && $0.bounds.height >= 100 }
-    let pool = real.isEmpty ? matches : real
-    return pool.filter { $0.isOnScreen }.max(by: { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height })
-        ?? pool.max(by: { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height })
+func resolveRunningPid(appName: String?, explicitPid: Int32?) -> (pid: Int32, app: String)? {
+  if let p = explicitPid, p > 0 { return (p, NSRunningApplication(processIdentifier: p)?.localizedName ?? "pid:\(p)") }
+  guard let raw = appName?.trimmed, !raw.isEmpty else { return nil }
+  let n = raw.lowercased(), apps = NSWorkspace.shared.runningApplications.filter { $0.activationPolicy != .prohibited || $0.localizedName != nil }
+  if let m = apps.first(where: { ($0.localizedName ?? "").lowercased() == n || ($0.bundleIdentifier ?? "").lowercased() == n })
+    ?? apps.first(where: { ($0.localizedName ?? "").lowercased().contains(n) || ($0.bundleIdentifier ?? "").lowercased().contains(n) }) {
+    return (m.processIdentifier, m.localizedName ?? raw)
+  }
+  return listAppWindows(appFilter: raw, onScreenOnly: false).first.map { ($0.pid, $0.app) }
 }
-private func resolveWindowRecord(appName: String?, windowId: Int?, pid: Int32?) -> WindowRecord? {
-    if let wid = windowId, wid > 0, let raw = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(clamping: wid)) as? [[String: Any]], let first = raw.first, let rec = parseWindowDict(first) { return rec }
-    let all = listAppWindows(appFilter: nil, onScreenOnly: false)
-    if let wid = windowId, let rec = all.first(where: { $0.windowId == wid }) { return rec }
-    if let p = pid, p > 0 { return pickMainWindow(all.filter { $0.pid == p }) }
-    if let app = appName?.trimmingCharacters(in: .whitespacesAndNewlines), !app.isEmpty {
-        let n = app.lowercased(), m = all.filter { $0.app.lowercased().contains(n) }
-        if m.isEmpty, let p = resolveRunningPid(appName: app, explicitPid: nil)?.pid { return pickMainWindow(all.filter { $0.pid == p }) }
-        return pickMainWindow(m)
-    }
-    return nil
+func pickMainWindow(_ ms: [WindowRecord]) -> WindowRecord? {
+  let real = ms.filter { $0.bounds.width >= 100 && $0.bounds.height >= 100 }, pool = real.isEmpty ? ms : real
+  let byA: (WindowRecord, WindowRecord) -> Bool = { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }
+  return pool.filter(\.isOnScreen).max(by: byA) ?? pool.max(by: byA)
+}
+func resolveWindowRecord(appName: String?, windowId: Int?, pid: Int32?) -> WindowRecord? {
+  if let wid = windowId, wid > 0, let raw = CGWindowListCopyWindowInfo([.optionIncludingWindow], CGWindowID(clamping: wid)) as? [Dict], let f = raw.first, let rec = parseWindowDict(f) { return rec }
+  let all = listAppWindows(appFilter: nil, onScreenOnly: false)
+  if let wid = windowId, let rec = all.first(where: { $0.windowId == wid }) { return rec }
+  if let p = pid, p > 0 { return pickMainWindow(all.filter { $0.pid == p }) }
+  guard let app = appName?.trimmed, !app.isEmpty else { return nil }
+  let m = all.filter { $0.app.lowercased().contains(app.lowercased()) }
+  return m.isEmpty ? resolveRunningPid(appName: app, explicitPid: nil).flatMap { r in pickMainWindow(all.filter { $0.pid == r.pid }) } : pickMainWindow(m)
+}
+func resolveTarget(_ args: Dict, usePid: Bool = false) -> (target: CapTarget, missingWin: Bool) {
+  let exWid = args.int("window_id"), appN = args.str("app"), disp = args.int("display") ?? 1, reg = args.dict("region"), wants = exWid != nil || !(appN ?? "").isEmpty
+  let rec = wants ? resolveWindowRecord(appName: appN, windowId: exWid, pid: usePid ? args.i32("pid") : nil) : nil, wid = exWid ?? rec?.windowId
+  return (CapTarget(rec: rec, wid: wid, disp: disp, reg: reg), wants && wid == nil)
 }
 
-// MARK: - Capture Engine (ScreenCaptureKit Multi-Stream Pool + Direct BGRA dHash + Native BGRX)
-private func makeBGRXContext(_ w: Int, _ h: Int) -> CGContext? {
-    CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: gRGBSpace, bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
+func makeBGRXContext(_ w: Int, _ h: Int) -> CGContext? {
+  CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0, space: gRGBSpace, bitmapInfo: CGBitmapInfo.byteOrder32Little.rawValue | CGImageAlphaInfo.noneSkipFirst.rawValue)
 }
-private func encodeCGImage(_ image: CGImage, format: String, quality: Double) -> Data? {
-    let data = NSMutableData(); guard let dest = CGImageDestinationCreateWithData(data, format == "png" ? gPngUTI : gJpegUTI, 1, nil) else { return nil }
-    CGImageDestinationAddImage(dest, image, (format == "png" ? [:] : [kCGImageDestinationLossyCompressionQuality: max(0.1, min(1.0, quality))]) as CFDictionary)
-    return CGImageDestinationFinalize(dest) ? (data as Data) : nil
+func encodeCGImage(_ image: CGImage, format: String, quality: Double) -> Data? {
+  let data = NSMutableData()
+  guard let dest = CGImageDestinationCreateWithData(data, format == "png" ? gPngUTI : gJpegUTI, 1, nil) else { return nil }
+  CGImageDestinationAddImage(dest, image, (format == "png" ? [:] : [kCGImageDestinationLossyCompressionQuality: max(0.1, min(1.0, quality))]) as CFDictionary)
+  return CGImageDestinationFinalize(dest) ? (data as Data) : nil
 }
-private func displayInfoForIndex(_ index: Int) -> (displayID: CGDirectDisplayID, bounds: CGRect, scale: Double)? {
-    var count: UInt32 = 0, ids = [CGDirectDisplayID](repeating: 0, count: 16)
-    guard CGGetActiveDisplayList(16, &ids, &count) == .success, count > 0 else { return nil }
-    let did = ids[max(1, min(Int(count), index)) - 1], b = CGDisplayBounds(did)
-    return (did, b, CGDisplayCopyDisplayMode(did).flatMap { b.width > 0 ? Double($0.pixelWidth) / Double(b.width) : nil } ?? 1.0)
+func displayInfo(_ index: Int) -> (displayID: CGDirectDisplayID, bounds: CGRect, scale: Double)? {
+  var count: UInt32 = 0, ids = [CGDirectDisplayID](repeating: 0, count: 16)
+  guard CGGetActiveDisplayList(16, &ids, &count) == .success, count > 0 else { return nil }
+  let did = ids[max(1, min(Int(count), index)) - 1], b = CGDisplayBounds(did)
+  return (did, b, CGDisplayCopyDisplayMode(did).flatMap { b.width > 0 ? Double($0.pixelWidth) / Double(b.width) : nil } ?? 1.0)
 }
-private func dHashFromLuma(_ luma: [UInt8]) -> UInt64 {
-    var h: UInt64 = 0
-    for y in 0..<8 { let r = y * 9; for x in 0..<8 where luma[r + x] > luma[r + x + 1] { h |= (UInt64(1) << UInt64(y * 8 + x)) } }
-    return h
+func dHashFromLuma(_ luma: [UInt8]) -> UInt64 {
+  var h: UInt64 = 0
+  for y in 0..<8 { for x in 0..<8 where luma[y * 9 + x] > luma[y * 9 + x + 1] { h |= (UInt64(1) << UInt64(y * 8 + x)) } }
+  return h
 }
-private func computeDHashAndBlank(_ image: CGImage) -> (hash: UInt64, blank: Bool) {
-    var px = [UInt8](repeating: 0, count: 72)
-    let ok = px.withUnsafeMutableBytes { buf -> Bool in
-        guard let b = buf.baseAddress, let ctx = CGContext(data: b, width: 9, height: 8, bitsPerComponent: 8, bytesPerRow: 9, space: gGraySpace, bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
-        ctx.interpolationQuality = .low; ctx.draw(image, in: CGRect(x: 0, y: 0, width: 9, height: 8)); return true
-    }
-    guard ok else { return (0, false) }
-    var lo: UInt8 = 255, hi: UInt8 = 0
-    for v in px { if v < lo { lo = v }; if v > hi { hi = v } }
-    return (dHashFromLuma(px), Int(hi) - Int(lo) <= 2)
+func computeDHashAndBlank(_ image: CGImage) -> (hash: UInt64, blank: Bool) {
+  guard let px = renderGrayPixels(image, width: 9, height: 8, interp: .low), let lo = px.min(), let hi = px.max() else { return (0, false) }
+  return (dHashFromLuma(px), Int(hi) - Int(lo) <= 2)
 }
-private func computeDHash(_ image: CGImage) -> UInt64 { computeDHashAndBlank(image).hash }
-private func computeDHashPixelBuffer(_ pb: CVPixelBuffer, lw: Int, lh: Int, region: [String: Any]?) -> UInt64 {
-    CVPixelBufferLockBaseAddress(pb, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-    guard let base = CVPixelBufferGetBaseAddress(pb) else { return 0 }
-    let pw = CVPixelBufferGetWidth(pb), ph = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb); guard pw > 0, ph > 0 else { return 0 }
-    let r = computeCropRect(pw, ph, lw, lh, region).pxRect ?? CGRect(x: 0, y: 0, width: pw, height: ph)
-    let x0 = Int(r.minX), y0 = Int(r.minY), rw = Int(r.width), rh = Int(r.height)
-    let ptr = base.assumingMemoryBound(to: UInt8.self); var luma = [UInt8](repeating: 0, count: 72)
-    for gy in 0..<8 {
-        let rowOff = min(ph - 1, y0 + (gy * 2 + 1) * rh / 16) * bpr
-        for gx in 0..<9 {
-            let off = rowOff + min(pw - 1, x0 + (gx * 2 + 1) * rw / 18) * 4
-            let bv = Int(ptr[off]) * 29, gv = Int(ptr[off + 1]) * 150, rv = Int(ptr[off + 2]) * 77
-            luma[gy * 9 + gx] = UInt8((bv + gv + rv) >> 8)
-        }
-    }
-    return dHashFromLuma(luma)
-}
-private struct FrameSample { let dhash: UInt64, exact: UInt64, pw: Int, ph: Int }
-private func hashBytes(_ p: UnsafeRawBufferPointer, seed: UInt64 = 14695981039346656037) -> UInt64 {
+struct FrameSample { let dhash: UInt64, exact: UInt64, pw: Int, ph: Int }
+func hashStridedRows(_ base: UnsafeRawPointer, y0: Int, y1: Int, bpr: Int, xOff: Int, rowBytes: Int) -> UInt64 {
+  func mix(_ p: UnsafeRawBufferPointer, _ seed: UInt64) -> UInt64 {
     var h = seed; let words = p.count / 8
     for i in 0..<words { h = (h ^ p.loadUnaligned(fromByteOffset: i * 8, as: UInt64.self)) &* 1099511628211; h ^= h >> 32 }
     for i in (words * 8)..<p.count { h = (h ^ UInt64(p[i])) &* 1099511628211 }
     return h
+  }
+  let hPx = y1 - y0, step = hPx >= 1100 ? 4 : (hPx >= 480 ? 2 : 1)
+  var h: UInt64 = 14695981039346656037, y = y0
+  while y < y1 { h = mix(UnsafeRawBufferPointer(start: base + y * bpr + xOff, count: rowBytes), h); y += step }
+  if step > 1, (y1 - 1 - y0) % step != 0 { h = mix(UnsafeRawBufferPointer(start: base + (y1 - 1) * bpr + xOff, count: rowBytes), h) }
+  return h
 }
-private func contentHashImage(_ image: CGImage) -> UInt64? {
-    guard let d = image.dataProvider?.data as Data? else { return nil }
-    let h = image.height; guard h > 0 else { return nil }
-    let row = image.width * image.bitsPerPixel / 8, bpr = image.bytesPerRow; guard d.count >= (h - 1) * bpr + row else { return nil }
-    let step = h >= 1100 ? 4 : (h >= 480 ? 2 : 1)
-    return d.withUnsafeBytes { p in
-        var acc: UInt64 = 14695981039346656037
-        var y = 0
-        while y < h { acc = hashBytes(UnsafeRawBufferPointer(rebasing: p[(y * bpr)..<(y * bpr + row)]), seed: acc); y += step }
-        if step > 1, (h - 1) % step != 0 { acc = hashBytes(UnsafeRawBufferPointer(rebasing: p[((h - 1) * bpr)..<((h - 1) * bpr + row)]), seed: acc) }
-        return acc
+func contentHashImage(_ image: CGImage) -> UInt64? {
+  guard let d = image.dataProvider?.data as Data?, image.height > 0 else { return nil }
+  let row = image.width * image.bitsPerPixel / 8, bpr = image.bytesPerRow
+  guard d.count >= (image.height - 1) * bpr + row else { return nil }
+  return d.withUnsafeBytes { p in p.baseAddress.map { hashStridedRows($0, y0: 0, y1: image.height, bpr: bpr, xOff: 0, rowBytes: row) } }
+}
+func samplePixelBuffer(_ pb: CVPixelBuffer, lw: Int, lh: Int, region: Dict?) -> FrameSample {
+  CVPixelBufferLockBaseAddress(pb, .readOnly)
+  defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
+  let pw = CVPixelBufferGetWidth(pb), ph = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
+  guard let base = CVPixelBufferGetBaseAddress(pb), pw > 0, ph > 0 else { return FrameSample(dhash: 0, exact: 0, pw: pw, ph: ph) }
+  let full = CGRect(x: 0, y: 0, width: pw, height: ph), r = (computeCropRect(pw, ph, lw, lh, region).pxRect ?? full).intersection(full)
+  let x0 = Int(r.minX), y0 = Int(r.minY), rw = Int(r.width), rh = Int(r.height), ptr = base.assumingMemoryBound(to: UInt8.self)
+  var luma = [UInt8](repeating: 0, count: 72)
+  for gy in 0..<8 {
+    let rowOff = min(ph - 1, y0 + (gy * 2 + 1) * rh / 16) * bpr
+    for gx in 0..<9 {
+      let off = rowOff + min(pw - 1, x0 + (gx * 2 + 1) * rw / 18) * 4
+      luma[gy * 9 + gx] = UInt8((Int(ptr[off]) * 29 + Int(ptr[off + 1]) * 150 + Int(ptr[off + 2]) * 77) >> 8)
     }
+  }
+  return FrameSample(dhash: dHashFromLuma(luma), exact: r.isEmpty ? 0 : hashStridedRows(base, y0: y0, y1: Int(r.maxY), bpr: bpr, xOff: x0 * 4, rowBytes: rw * 4), pw: pw, ph: ph)
 }
-private func contentHashPixelBuffer(_ pb: CVPixelBuffer, lw: Int, lh: Int, region: [String: Any]?) -> UInt64 {
-    CVPixelBufferLockBaseAddress(pb, .readOnly); defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-    guard let base = CVPixelBufferGetBaseAddress(pb) else { return 0 }
-    let pw = CVPixelBufferGetWidth(pb), ph = CVPixelBufferGetHeight(pb), bpr = CVPixelBufferGetBytesPerRow(pb)
-    let r = (computeCropRect(pw, ph, lw, lh, region).pxRect ?? CGRect(x: 0, y: 0, width: pw, height: ph)).intersection(CGRect(x: 0, y: 0, width: pw, height: ph))
-    guard !r.isEmpty else { return 0 }
-    let y0 = Int(r.minY), y1 = Int(r.maxY), hPx = y1 - y0, step = hPx >= 1100 ? 4 : (hPx >= 480 ? 2 : 1)
-    let xOff = Int(r.minX) * 4, rowBytes = Int(r.width) * 4
-    var h: UInt64 = 14695981039346656037
-    var y = y0
-    while y < y1 { h = hashBytes(UnsafeRawBufferPointer(start: base + y * bpr + xOff, count: rowBytes), seed: h); y += step }
-    if step > 1, (y1 - 1 - y0) % step != 0 { h = hashBytes(UnsafeRawBufferPointer(start: base + (y1 - 1) * bpr + xOff, count: rowBytes), seed: h) }
-    return h
+func dHashHex(_ h: UInt64) -> String { String(format: "%016llx", h) }
+func hamming(_ a: UInt64, _ b: UInt64) -> Int { (a ^ b).nonzeroBitCount }
+final class FrameHashCache {
+  private let cache = LruCache<String, (hash: UInt64, exact: UInt64?)>(cap: 256)
+  func check(key: String, hash: UInt64, exact: UInt64?, mayskip: Bool, threshold: Int = 2) -> (changed: Bool, contentChanged: Bool) {
+    let ref = cache.get(key), changed = ref.map { hamming(hash, $0.hash) > threshold } ?? true
+    if changed || !mayskip { cache.put(key, (hash, exact)) }
+    return (changed, changed || ref?.exact != exact)
+  }
 }
-private func dHashHex(_ h: UInt64) -> String { String(format: "%016llx", h) }
-private func hammingDistance(_ a: UInt64, _ b: UInt64) -> Int { (a ^ b).nonzeroBitCount }
-private final class FrameHashCache {
-    private var refs: [String: (hash: UInt64, exact: UInt64?)] = [:]; private let lock = NSLock()
-    func check(key: String, hash: UInt64, exact: UInt64?, mayskip: Bool, threshold: Int = 2) -> (changed: Bool, contentChanged: Bool) {
-        lock.lock(); defer { lock.unlock() }
-        let ref = refs[key], changed = ref.map { hammingDistance(hash, $0.hash) > threshold } ?? true
-        if changed || !mayskip { if refs.count >= 256 && ref == nil { refs.removeAll(keepingCapacity: true) }; refs[key] = (hash, exact) }
-        return (changed, changed || ref?.exact != exact)
+func computeCropRect(_ imgW: Int, _ imgH: Int, _ lw: Int, _ lh: Int, _ region: Dict?) -> (pxRect: CGRect?, lw: Int, lh: Int, origin: [String: Int]?) {
+  let oLW = max(1, lw), oLH = max(1, lh)
+  guard imgW > 0, imgH > 0, let r = region, let rx0 = r.dbl("x"), let ry0 = r.dbl("y"), let rw0 = r.dbl("width"), let rh0 = r.dbl("height"),
+        rx0.isFinite, ry0.isFinite, rw0.isFinite, rh0.isFinite, rw0 > 0, rh0 > 0 else { return (nil, oLW, oLH, nil) }
+  let rx = max(0, min(Double(oLW - 1), rx0)), ry = max(0, min(Double(oLH - 1), ry0)), rw = max(1, min(Double(oLW) - rx, rw0)), rh = max(1, min(Double(oLH) - ry, rh0))
+  let sx = Double(imgW) / Double(oLW), sy = Double(imgH) / Double(oLH), px = floor(rx * sx), py = floor(ry * sy)
+  return (CGRect(x: px, y: py, width: min(Double(imgW) - px, max(1, round(rw * sx))), height: min(Double(imgH) - py, max(1, round(rh * sy)))), max(1, ir(rw)), max(1, ir(rh)), ["x": ir(px / sx), "y": ir(py / sy)])
+}
+let gSomColors: [(CGColor, CGColor)] = [(0.05, 0.65, 0.91), (0.96, 0.62, 0.04), (0.06, 0.73, 0.51), (0.96, 0.25, 0.37)].map {
+  (NSColor(srgbRed: $0.0, green: $0.1, blue: $0.2, alpha: 0.94).cgColor, NSColor(srgbRed: $0.0, green: $0.1, blue: $0.2, alpha: 0.96).cgColor)
+}
+let gSomBorder = NSColor(srgbRed: 0.05, green: 0.06, blue: 0.09, alpha: 0.95).cgColor
+let gSomAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .bold), .foregroundColor: NSColor.white]
+func cropResizeAndSom(_ image: CGImage, lw: Int, lh: Int, region: Dict?, maxW: Int?, somNodes: [Dict]? = nil, origin: CGPoint = .zero) -> (image: CGImage, lw: Int, lh: Int, regOrigin: [String: Int]?, drawn: [Dict]) {
+  let crop = computeCropRect(image.width, image.height, lw, lh, region), base = (crop.pxRect.flatMap { image.cropping(to: $0) }) ?? image
+  var tw = base.width, th = base.height
+  if let mw = maxW.map({ min(4096, max(160, $0)) }), tw > mw && th > 0 { (th, tw) = (max(1, ir(Double(th) * Double(mw) / Double(tw))), mw) }
+  let nodes = somNodes ?? []
+  guard (tw != base.width || th != base.height || somNodes != nil), tw > 0, th > 0, let ctx = makeBGRXContext(tw, th) else { return (base, crop.lw, crop.lh, crop.origin, []) }
+  ctx.interpolationQuality = .medium; ctx.draw(base, in: CGRect(x: 0, y: 0, width: tw, height: th))
+  var drawn: [Dict] = []
+  if !nodes.isEmpty {
+    let sx = Double(tw) / Double(crop.lw), sy = Double(th) / Double(crop.lh), ox = Double(origin.x) + Double(crop.origin?["x"] ?? 0), oy = Double(origin.y) + Double(crop.origin?["y"] ?? 0), area = Double(tw * th)
+    var placed: [CGRect] = []
+    NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+    for (idx, n) in nodes.enumerated() {
+      guard let ref = n.s("ref"), let fr = n["frame"] as? [String: Int], let fx = fr["x"], let fy = fr["y"], let fw = fr["w"], let fh = fr["h"], fw > 0, fh > 0 else { continue }
+      let role = n.s("role") ?? "", label = n.s("title") ?? n.s("description"), rw = Double(fw) * sx, rh = Double(fh) * sy
+      if ((role == "AXRow" || role == "AXCell") && label == nil && n["value"] == nil) || rw < 6 || rh < 6 || rw * rh > area * 0.55 || (rw > Double(tw) * 0.9 && rh > Double(th) * 0.9) { continue }
+      let box = CGRect(x: (Double(fx) - ox) * sx, y: Double(th) - ((Double(fy) - oy) * sy + rh), width: rw, height: rh)
+      guard box.intersects(CGRect(x: 0, y: 0, width: Double(tw), height: Double(th))) else { continue }
+      ctx.setStrokeColor(gSomColors[idx % 4].0); ctx.setLineWidth(1.6); ctx.stroke(box.insetBy(dx: 0.8, dy: 0.8))
+      let tag = ref as NSString, sz = tag.size(withAttributes: gSomAttrs), pW = ceil(sz.width) + 8, pH = ceil(sz.height) + 3
+      let cands = [(box.minX, box.maxY - pH), (box.maxX - pW, box.maxY - pH), (box.minX, box.minY), (box.minX + pW + 2, box.maxY - pH), (box.minX, box.maxY - pH * 2 - 2)].map {
+        CGRect(x: max(1, min(CGFloat(tw) - pW - 1, $0.0)), y: max(1, min(CGFloat(th) - pH - 1, $0.1)), width: pW, height: pH)
+      }
+      let badge = cands.first(where: { r in !placed.contains { $0.intersects(r) } }) ?? cands[0]
+      placed.append(badge)
+      ctx.setFillColor(gSomColors[idx % 4].1); ctx.fill(badge); ctx.setStrokeColor(gSomBorder); ctx.setLineWidth(1.0); ctx.stroke(badge)
+      tag.draw(at: NSPoint(x: badge.minX + 4, y: badge.minY + 1.5), withAttributes: gSomAttrs)
+      drawn.append(dict(["ref": ref, "role": role, "cx": fx + fw / 2, "cy": fy + fh / 2, "frame": fr, "title": label, "value": n.s("value")]))
     }
+    NSGraphicsContext.restoreGraphicsState()
+  }
+  return (ctx.makeImage() ?? base, crop.lw, crop.lh, crop.origin, drawn)
 }
-private func computeCropRect(_ imgW: Int, _ imgH: Int, _ lw: Int, _ lh: Int, _ region: [String: Any]?) -> (pxRect: CGRect?, lw: Int, lh: Int, origin: [String: Int]?) {
-    let oLW = max(1, lw), oLH = max(1, lh)
-    guard let r = region, let rx0 = r.dbl("x"), let ry0 = r.dbl("y"), let rw0 = r.dbl("width"), let rh0 = r.dbl("height"), rw0 > 0, rh0 > 0 else { return (nil, oLW, oLH, nil) }
-    let rx = max(0, min(Double(max(0, oLW - 1)), rx0)), ry = max(0, min(Double(max(0, oLH - 1)), ry0))
-    let rw = max(1, min(Double(oLW) - rx, rw0)), rh = max(1, min(Double(oLH) - ry, rh0))
-    let sx = Double(imgW) / Double(oLW), sy = Double(imgH) / Double(oLH)
-    return (CGRect(x: floor(rx * sx), y: floor(ry * sy), width: max(1, round(rw * sx)), height: max(1, round(rh * sy))), max(1, Int(round(rw))), max(1, Int(round(rh))), ["x": Int(round(rx)), "y": Int(round(ry))])
+
+struct OcrHit { let text: String, cx: Int, cy: Int, frame: [String: Int], confidence: Double }
+final class OcrCache {
+  private let cache = LruCache<String, [OcrHit]>(cap: 24)
+  func get(_ k: String) -> [OcrHit]? { cache.get(k) }
+  func put(_ k: String, _ h: [OcrHit]) { cache.put(k, h) }
 }
-private let gSomPalette: [(CGFloat, CGFloat, CGFloat)] = [(0.05, 0.65, 0.91), (0.96, 0.62, 0.04), (0.06, 0.73, 0.51), (0.96, 0.25, 0.37)]
-private let gSomStroke = gSomPalette.map { NSColor(srgbRed: $0.0, green: $0.1, blue: $0.2, alpha: 0.94).cgColor }
-private let gSomFill = gSomPalette.map { NSColor(srgbRed: $0.0, green: $0.1, blue: $0.2, alpha: 0.96).cgColor }
-private let gSomBadgeBorder = NSColor(srgbRed: 0.05, green: 0.06, blue: 0.09, alpha: 0.95).cgColor
-private let gSomTextAttrs: [NSAttributedString.Key: Any] = [.font: NSFont.monospacedSystemFont(ofSize: 11, weight: .bold), .foregroundColor: NSColor.white]
-private func cropResizeAndSom(_ image: CGImage, logicalW: Int, logicalH: Int, region: [String: Any]?, maxWidth: Int?, somNodes: [[String: Any]]? = nil, capOriginX: Double = 0, capOriginY: Double = 0) -> (image: CGImage, lw: Int, lh: Int, regionOrigin: [String: Int]?, drawn: [[String: Any]]) {
-    let crop = computeCropRect(image.width, image.height, logicalW, logicalH, region)
-    let baseImg = (crop.pxRect.flatMap { image.cropping(to: $0) }) ?? image
-    var tw = baseImg.width, th = baseImg.height
-    if let mwRaw = maxWidth { let mw = min(4096, max(160, mwRaw)); if tw > mw && th > 0 { th = max(1, Int(round(Double(th) * Double(mw) / Double(tw)))); tw = mw } }
-    let nodes = somNodes ?? []
-    guard (tw != baseImg.width || th != baseImg.height || somNodes != nil), tw > 0, th > 0, let ctx = makeBGRXContext(tw, th) else { return (baseImg, crop.lw, crop.lh, crop.origin, []) }
-    ctx.interpolationQuality = .medium; ctx.draw(baseImg, in: CGRect(x: 0, y: 0, width: tw, height: th))
-    var drawn: [[String: Any]] = []
-    if !nodes.isEmpty {
-        let sx = Double(tw) / Double(crop.lw), sy = Double(th) / Double(crop.lh), ox = capOriginX + Double(crop.origin?["x"] ?? 0), oy = capOriginY + Double(crop.origin?["y"] ?? 0)
-        let imgArea = Double(tw * th); var placedBadges: [CGRect] = []
-        NSGraphicsContext.saveGraphicsState(); NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        for (idx, n) in nodes.enumerated() {
-            guard let ref = n["ref"] as? String, let fr = n["frame"] as? [String: Int], let fx = fr["x"], let fy = fr["y"], let fw = fr["w"], let fh = fr["h"], fw > 0, fh > 0 else { continue }
-            let role = n["role"] as? String ?? "", label = (n["title"] as? String) ?? (n["description"] as? String)
-            if (role == "AXRow" || role == "AXCell") && label == nil && (n["value"] as? String) == nil { continue }
-            let rw = Double(fw) * sx, rh = Double(fh) * sy
-            if rw < 6 || rh < 6 || (rw * rh > imgArea * 0.55) || (rw > Double(tw) * 0.90 && rh > Double(th) * 0.90) { continue }
-            let box = CGRect(x: (Double(fx) - ox) * sx, y: Double(th) - ((Double(fy) - oy) * sy + rh), width: rw, height: rh)
-            if !box.intersects(CGRect(x: 0, y: 0, width: Double(tw), height: Double(th))) { continue }
-            ctx.setStrokeColor(gSomStroke[idx % 4]); ctx.setLineWidth(1.6); ctx.stroke(box.insetBy(dx: 0.8, dy: 0.8))
-            let tag = ref as NSString, sz = tag.size(withAttributes: gSomTextAttrs), pW = ceil(sz.width) + 8, pH = ceil(sz.height) + 3
-            let cands: [(CGFloat, CGFloat)] = [(box.minX, box.maxY - pH), (box.maxX - pW, box.maxY - pH), (box.minX, box.minY), (box.minX + pW + 2, box.maxY - pH), (box.minX, box.maxY - pH * 2 - 2)]
-            var badge = CGRect(x: max(1, min(CGFloat(tw) - pW - 1, box.minX)), y: max(1, min(CGFloat(th) - pH - 1, box.maxY - pH)), width: pW, height: pH)
-            for (cx0, cy0) in cands {
-                let r = CGRect(x: max(1, min(CGFloat(tw) - pW - 1, cx0)), y: max(1, min(CGFloat(th) - pH - 1, cy0)), width: pW, height: pH)
-                if !placedBadges.contains(where: { $0.intersects(r) }) { badge = r; break }
-            }
-            placedBadges.append(badge)
-            ctx.setFillColor(gSomFill[idx % 4]); ctx.fill(badge)
-            ctx.setStrokeColor(gSomBadgeBorder); ctx.setLineWidth(1.0); ctx.stroke(badge)
-            tag.draw(at: NSPoint(x: badge.minX + 4, y: badge.minY + 1.5), withAttributes: gSomTextAttrs)
-            var c: [String: Any] = ["ref": ref, "role": role, "cx": fx + fw / 2, "cy": fy + fh / 2, "frame": fr]
-            if let t = label { c["title"] = t }; if let v = n["value"] as? String { c["value"] = v }
-            drawn.append(c)
-        }
-        NSGraphicsContext.restoreGraphicsState()
-    }
-    return (ctx.makeImage() ?? baseImg, crop.lw, crop.lh, crop.origin, drawn)
+let gOcrCache = OcrCache(), gRemoteAppsFile = "\(xdgPath("XDG_CONFIG_HOME", ".config"))/remote-apps.json"
+let _asciiFastOcrHints = ["vnc", "xquartz", "x11", "terminal", "iterm", "warp", "ghostty", "alacritty", "kitty", "wezterm", "citrix", "remote desktop"]
+let _remoteDesktopHints = ["vnc", "xquartz", "x11", "citrix", "remote desktop", "windows app", "nomachine", "parsec", "moonlight", "rustdesk", "anydesk", "teamviewer", "vmware", "parallels", "utm", "qemu"]
+var gCustomRemoteAppsCache: (at: CFAbsoluteTime, items: [String]) = (0, [])
+func loadCustomRemoteApps() -> [String] {
+  let now = nowT(), cached = withStateLock { gCustomRemoteAppsCache }
+  if now - cached.at < 5.0 { return cached.items }
+  var out = (envStr("MAC_CONTROL_REMOTE_APPS") ?? "").split(separator: ",").map { String($0).trimmed.lowercased() }.filter { !$0.isEmpty }
+  if let d = fm.contents(atPath: gRemoteAppsFile), let o = try? JSONSerialization.jsonObject(with: d) {
+    out += ((o as? [String]) ?? ((o as? Dict)?["apps"] as? [String]) ?? []).map { $0.trimmed.lowercased() }.filter { !$0.isEmpty }
+  }
+  let uniq = Array(Set(out))
+  withStateLock { gCustomRemoteAppsCache = (now, uniq) }
+  return uniq
 }
-private struct OcrHit { let text: String, cx: Int, cy: Int, frame: [String: Int], confidence: Double }
-private final class OcrCache {
-    private var items: [(key: String, hits: [OcrHit])] = []; private let lock = NSLock()
-    func get(_ k: String) -> [OcrHit]? { lock.lock(); defer { lock.unlock() }; return items.first { $0.key == k }?.hits }
-    func put(_ k: String, _ h: [OcrHit]) { lock.lock(); items.removeAll { $0.key == k }; items.append((k, h)); if items.count > 24 { items.removeFirst() }; lock.unlock() }
+func matchAppHints(pid: pid_t?, appName: String?, hints: [String], includeCustom: Bool, fallbackFront: Bool = false) -> Bool {
+  let app: NSRunningApplication? = (pid ?? 0) > 0 ? NSRunningApplication(processIdentifier: pid!) : ((fallbackFront && (appName ?? "").isEmpty) ? frontApp : nil)
+  let hay = "\((appName ?? "").lowercased()) \((app?.localizedName ?? "").lowercased()) \((app?.bundleIdentifier ?? "").lowercased())"
+  return hints.contains(where: { hay.contains($0) }) || (includeCustom && loadCustomRemoteApps().contains(where: { hay.contains($0) }))
 }
-private let gOcrCache = OcrCache()
-private let gRemoteAppsFile = "\(xdgPath("XDG_CONFIG_HOME", ".config"))/remote-apps.json"
-private var gCustomRemoteAppsCache: (at: CFAbsoluteTime, items: [String]) = (0, [])
-private func loadCustomRemoteApps() -> [String] {
-    let now = CFAbsoluteTimeGetCurrent()
-    gStateLock.lock(); let cached = gCustomRemoteAppsCache; gStateLock.unlock()
-    if now - cached.at < 5.0 { return cached.items }
-    var out: [String] = []
-    if let env = ProcessInfo.processInfo.environment["MAC_CONTROL_REMOTE_APPS"], !env.isEmpty {
-        out.append(contentsOf: env.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
-    }
-    if let data = FileManager.default.contents(atPath: gRemoteAppsFile), let obj = try? JSONSerialization.jsonObject(with: data) {
-        let arr = (obj as? [String]) ?? ((obj as? [String: Any])?["apps"] as? [String]) ?? []
-        out.append(contentsOf: arr.map { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }.filter { !$0.isEmpty })
-    }
-    let uniq = Array(Set(out))
-    gStateLock.lock(); gCustomRemoteAppsCache = (now, uniq); gStateLock.unlock()
-    return uniq
+func isRemoteDesktopApp(pid: pid_t, appName: String) -> Bool { matchAppHints(pid: pid, appName: appName, hints: _remoteDesktopHints, includeCustom: true) }
+func runVisionOcr(_ image: CGImage, lw: Int, lh: Int, ox: Double = 0, oy: Double = 0, fast: Bool = false, maxItems: Int = 80, preHash: UInt64? = nil) -> [OcrHit] {
+  let cacheKey = (preHash ?? contentHashImage(image)).map { "\($0):\(image.width)x\(image.height):\(lw)x\(lh):\(ox),\(oy):\(fast)" }
+  if let k = cacheKey, let c = gOcrCache.get(k) { return Array(c.prefix(min(250, max(1, maxItems)))) }
+  let req = VNRecognizeTextRequest()
+  req.recognitionLevel = fast ? .fast : .accurate; req.usesLanguageCorrection = false; req.minimumTextHeight = 0.008
+  if !fast { req.recognitionLanguages = ["zh-Hans", "en-US"] }
+  guard (try? VNImageRequestHandler(cgImage: image, options: [:]).perform([req])) != nil, let obs = req.results else { return [] }
+  let dlw = Double(max(1, lw)), dlh = Double(max(1, lh))
+  let hits: [OcrHit] = obs.compactMap { o -> OcrHit? in
+    guard let cand = o.topCandidates(1).first, cand.confidence >= 0.30 else { return nil }
+    let txt = cand.string.trimmed; guard !txt.isEmpty else { return nil }
+    let bb = o.boundingBox, fx = ir(ox + Double(bb.origin.x) * dlw), fy = ir(oy + (1.0 - Double(bb.origin.y) - Double(bb.size.height)) * dlh)
+    let fw = max(1, ir(Double(bb.size.width) * dlw)), fh = max(1, ir(Double(bb.size.height) * dlh))
+    return OcrHit(text: txt, cx: fx + fw / 2, cy: fy + fh / 2, frame: ["x": fx, "y": fy, "w": fw, "h": fh], confidence: round(Double(cand.confidence) * 1000) / 1000)
+  }.sorted { ($0.cy / 14) != ($1.cy / 14) ? ($0.cy / 14) < ($1.cy / 14) : $0.cx < $1.cx }
+  if let k = cacheKey { gOcrCache.put(k, hits) }
+  return Array(hits.prefix(min(250, max(1, maxItems))))
 }
-private let _asciiFastOcrHints = ["vnc", "xquartz", "x11", "terminal", "iterm", "warp", "ghostty", "alacritty", "kitty", "wezterm", "citrix", "remote desktop"]
-private func prefersFastAsciiOcr(pid: pid_t?, appName: String?) -> Bool {
-    let app: NSRunningApplication? = {
-        if let p = pid, p > 0 { return NSRunningApplication(processIdentifier: p) }
-        if (appName ?? "").isEmpty { return NSWorkspace.shared.frontmostApplication }
-        return nil
-    }()
-    let hay = "\((appName ?? "").lowercased()) \((app?.localizedName ?? "").lowercased()) \((app?.bundleIdentifier ?? "").lowercased())"
-    return _asciiFastOcrHints.contains(where: { hay.contains($0) }) || loadCustomRemoteApps().contains(where: { hay.contains($0) })
+func matchOcrHit(_ hits: [OcrHit], query: String, exact: Bool = false, occurrence: Int = 0) -> OcrHit? {
+  let q = query.trimmed.lowercased(); guard !q.isEmpty else { return nil }
+  let ex = hits.filter { $0.text.lowercased() == q }
+  if !ex.isEmpty { return ex[min(max(0, occurrence), ex.count - 1)] }
+  guard !exact else { return nil }
+  let sub = hits.filter { $0.text.lowercased().contains(q) }.sorted { $0.text.count != $1.text.count ? $0.text.count < $1.text.count : $0.cy < $1.cy }
+  return sub.isEmpty ? nil : sub[min(max(0, occurrence), sub.count - 1)]
 }
-private func runVisionOcr(_ image: CGImage, logicalW: Int, logicalH: Int, originX: Double = 0, originY: Double = 0, fast: Bool = false, maxItems: Int = 80, precomputedHash: UInt64? = nil) -> [OcrHit] {
-    let cacheKey: String? = (precomputedHash ?? contentHashImage(image)).map { h in "\(h):\(image.width)x\(image.height):\(logicalW)x\(logicalH):\(originX),\(originY):\(fast)" }
-    if let k = cacheKey, let c = gOcrCache.get(k) { return Array(c.prefix(min(250, max(1, maxItems)))) }
-    let req = VNRecognizeTextRequest()
-    req.recognitionLevel = fast ? .fast : .accurate
-    req.usesLanguageCorrection = false
-    req.minimumTextHeight = 0.008
-    if !fast { req.recognitionLanguages = ["zh-Hans", "en-US"] }
-    let handler = VNImageRequestHandler(cgImage: image, options: [:])
-    do { try handler.perform([req]) } catch { return [] }
-    guard let obs = req.results else { return [] }
-    let lw = Double(max(1, logicalW)), lh = Double(max(1, logicalH))
-    var hits: [OcrHit] = []
-    for o in obs {
-        guard let cand = o.topCandidates(1).first, cand.confidence >= 0.30 else { continue }
-        let txt = cand.string.trimmingCharacters(in: .whitespacesAndNewlines); if txt.isEmpty { continue }
-        let bb = o.boundingBox
-        let fx = Int(round(originX + Double(bb.origin.x) * lw))
-        let fy = Int(round(originY + (1.0 - Double(bb.origin.y) - Double(bb.size.height)) * lh))
-        let fw = max(1, Int(round(Double(bb.size.width) * lw))), fh = max(1, Int(round(Double(bb.size.height) * lh)))
-        hits.append(OcrHit(text: txt, cx: fx + fw / 2, cy: fy + fh / 2, frame: ["x": fx, "y": fy, "w": fw, "h": fh], confidence: round(Double(cand.confidence) * 1000) / 1000))
-    }
-    hits.sort { let r1 = $0.cy / 14, r2 = $1.cy / 14; return r1 != r2 ? r1 < r2 : $0.cx < $1.cx }
-    if let k = cacheKey { gOcrCache.put(k, hits) }
-    return Array(hits.prefix(min(250, max(1, maxItems))))
-}
-private func ocrHitsToDicts(_ hits: [OcrHit]) -> [[String: Any]] {
-    hits.map { ["text": $0.text, "cx": $0.cx, "cy": $0.cy, "frame": $0.frame, "confidence": $0.confidence] }
-}
-private func matchOcrHit(_ hits: [OcrHit], query: String, exact: Bool = false, occurrence: Int = 0) -> OcrHit? {
-    let q = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(); guard !q.isEmpty else { return nil }
-    let exactMatches = hits.filter { $0.text.lowercased() == q }
-    if !exactMatches.isEmpty { return exactMatches[min(max(0, occurrence), exactMatches.count - 1)] }
-    if exact { return nil }
-    let sub = hits.filter { $0.text.lowercased().contains(q) }.sorted { $0.text.count != $1.text.count ? $0.text.count < $1.text.count : $0.cy < $1.cy }
-    return sub.isEmpty ? nil : sub[min(max(0, occurrence), sub.count - 1)]
-}
+
 @available(macOS 14.0, *)
-private final class SCFilterCache: @unchecked Sendable {
-    static let shared = SCFilterCache()
-    private let lock = NSLock(); private var items: [String: (filter: SCContentFilter, lw: Int, lh: Int, size: CGSize, at: CFAbsoluteTime)] = [:]
-    static func key(windowId: Int?, displayIndex: Int) -> String { windowId.map { "win:\($0)" } ?? "disp:\(displayInfoForIndex(displayIndex)?.displayID ?? 0)" }
-    func get(_ key: String, size: CGSize?) -> (filter: SCContentFilter, lw: Int, lh: Int)? {
-        lock.lock(); defer { lock.unlock() }
-        guard let s = size, let it = items[key], CFAbsoluteTimeGetCurrent() - it.at < 60, it.size == s else { return nil }
-        return (it.filter, it.lw, it.lh)
-    }
-    func put(_ key: String, _ f: SCContentFilter, _ lw: Int, _ lh: Int, size: CGSize?) { guard let size else { return }; lock.lock(); if items.count >= 64 { items.removeAll() }; items[key] = (f, lw, lh, size, CFAbsoluteTimeGetCurrent()); lock.unlock() }
-    func evict(_ key: String) { lock.lock(); items[key] = nil; lock.unlock() }
-}
-@available(macOS 14.0, *)
-private func buildSCFilter(windowId: Int?, displayIndex: Int, scale: Double, maxWidth: Int? = nil) async throws -> (SCContentFilter, SCStreamConfiguration, Int, Int)? {
-    let cacheKey = SCFilterCache.key(windowId: windowId, displayIndex: displayIndex)
-    let curSize = windowId != nil ? resolveWindowRecord(appName: nil, windowId: windowId, pid: nil)?.bounds.size : displayInfoForIndex(displayIndex)?.bounds.size
+enum SCFilters {
+  static let cache = LruCache<String, (f: SCContentFilter, lw: Int, lh: Int, sz: CGSize, at: CFAbsoluteTime)>(cap: 64)
+  static func key(_ t: CapTarget) -> String { t.wid.map { "win:\($0)" } ?? "disp:\(displayInfo(t.disp)?.displayID ?? 0)" }
+  static func build(_ t: CapTarget, scale: Double, maxW: Int? = nil) async throws -> (SCContentFilter, SCStreamConfiguration, Int, Int)? {
+    let ck = key(t), curSz = t.wid != nil ? (t.rec ?? resolveWindowRecord(appName: nil, windowId: t.wid, pid: nil))?.bounds.size : displayInfo(t.disp)?.bounds.size
     let filter: SCContentFilter, lw: Int, lh: Int
-    if let hit = SCFilterCache.shared.get(cacheKey, size: curSize) { (filter, lw, lh) = hit } else {
-        let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
-        if let wid = windowId {
-            guard let win = content.windows.first(where: { Int($0.windowID) == wid }) else { return nil }
-            filter = SCContentFilter(desktopIndependentWindow: win); lw = max(1, Int(round(win.frame.width))); lh = max(1, Int(round(win.frame.height)))
-        } else {
-            guard let disp = displayInfoForIndex(displayIndex).flatMap({ i in content.displays.first { $0.displayID == i.displayID } }) ?? content.displays.first else { return nil }
-            filter = SCContentFilter(display: disp, excludingWindows: []); lw = Int(disp.width); lh = Int(disp.height)
-        }
-        SCFilterCache.shared.put(cacheKey, filter, lw, lh, size: curSize)
+    if let s = curSz, let it = cache.get(ck), nowT() - it.at < 60, it.sz == s { (filter, lw, lh) = (it.f, it.lw, it.lh) } else {
+      let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: false)
+      if let wid = t.wid {
+        guard let win = content.windows.first(where: { Int($0.windowID) == wid }) else { return nil }
+        (filter, lw, lh) = (SCContentFilter(desktopIndependentWindow: win), max(1, ir(win.frame.width)), max(1, ir(win.frame.height)))
+      } else {
+        guard let d = displayInfo(t.disp).flatMap({ i in content.displays.first { $0.displayID == i.displayID } }) ?? content.displays.first else { return nil }
+        (filter, lw, lh) = (SCContentFilter(display: d, excludingWindows: []), Int(d.width), Int(d.height))
+      }
+      if let s = curSz { cache.put(ck, (filter, lw, lh, s, nowT())) }
     }
-    let eff = max(0.5, min(2.0, scale)); var outW = max(1, Int(round(Double(lw) * eff))), outH = max(1, Int(round(Double(lh) * eff)))
-    if let mwRaw = maxWidth { let mw = min(4096, max(160, mwRaw)); if outW > mw { outH = max(1, Int(round(Double(outH) * Double(mw) / Double(outW)))); outW = mw } }
-    let cfg = SCStreamConfiguration(); cfg.showsCursor = false; cfg.minimumFrameInterval = CMTime(value: 1, timescale: 10); cfg.queueDepth = 3
+    let eff = max(0.5, min(2.0, scale))
+    var outW = max(1, ir(Double(lw) * eff)), outH = max(1, ir(Double(lh) * eff))
+    if let mw = maxW.map({ min(4096, max(160, $0)) }), outW > mw { (outH, outW) = (max(1, ir(Double(outH) * Double(mw) / Double(outW))), mw) }
+    let cfg = SCStreamConfiguration()
+    cfg.showsCursor = false; cfg.minimumFrameInterval = CMTime(value: 1, timescale: 10); cfg.queueDepth = 3
     cfg.pixelFormat = kCVPixelFormatType_32BGRA; cfg.width = outW; cfg.height = outH
     return (filter, cfg, lw, lh)
+  }
 }
 @available(macOS 14.0, *)
-private final class CaptureBox: @unchecked Sendable { var image: CGImage?; var lw = 0, lh = 0 }
+final class CaptureBox: @unchecked Sendable { var image: CGImage?; var lw = 0, lh = 0 }
 @available(macOS 14.0, *)
-private final class WarmStreamSlot: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
-    private let lock = NSLock(), sampleQueue = DispatchQueue(label: "mac-control.scstream.output", qos: .userInteractive)
-    private var activeKey: String?, stream: SCStream?, latestPB: CVPixelBuffer?, cachedCG: CGImage?, lw = 0, lh = 0, streamPxW = 0, firstSem: DispatchSemaphore?, idleWork: DispatchWorkItem?, gen: UInt64 = 0
-    var lastUsedAt: CFAbsoluteTime = 0
-    var isStreamActive: Bool { lock.lock(); defer { lock.unlock() }; return stream != nil }
-    private func resetLocked(bumpGen: Bool) -> (SCStream?, DispatchSemaphore?) {
-        let r = (stream, firstSem); stream = nil; activeKey = nil; latestPB = nil; cachedCG = nil; lw = 0; lh = 0; streamPxW = 0; idleWork?.cancel(); idleWork = nil; firstSem = nil
-        if bumpGen { gen &+= 1 }; return r
+final class WarmStreamSlot: NSObject, SCStreamOutput, SCStreamDelegate, @unchecked Sendable {
+  private let lock = NSLock(), sampleQ = DispatchQueue(label: "mac-control.scstream.output", qos: .userInteractive)
+  private var activeKey: String?, stream: SCStream?, latestPB: CVPixelBuffer?, cachedCG: CGImage?, lw = 0, lh = 0, pxW = 0, firstSem: DispatchSemaphore?, idleWork: DispatchWorkItem?, gen: UInt64 = 0
+  var lastUsedAt: CFAbsoluteTime = 0
+  var isStreamActive: Bool { lock.sync { stream != nil } }
+  private func resetLocked(bumpGen: Bool) -> (SCStream?, DispatchSemaphore?) {
+    let r = (stream, firstSem); idleWork?.cancel()
+    (activeKey, stream, latestPB, cachedCG, lw, lh, pxW, firstSem, idleWork) = (nil, nil, nil, nil, 0, 0, 0, nil, nil)
+    if bumpGen { gen &+= 1 }
+    return r
+  }
+  func stream(_ s: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
+    guard type == .screen, CMSampleBufferIsValid(sb), let pb = CMSampleBufferGetImageBuffer(sb) else { return }
+    if let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[AnyHashable: Any]],
+       let raw = atts.first?[SCStreamFrameInfo.status.rawValue as AnyHashable] as? Int, let fst = SCFrameStatus(rawValue: raw), fst != .complete { return }
+    lock.sync { () -> DispatchSemaphore? in
+      guard self.stream === s else { return nil }
+      (latestPB, cachedCG, pxW) = (pb, nil, CVPixelBufferGetWidth(pb))
+      let f = firstSem; firstSem = nil; return f
+    }?.signal()
+  }
+  func stream(_ s: SCStream, didStopWithError error: Error) { lock.sync { self.stream === s ? resetLocked(bumpGen: true).1 : nil }?.signal() }
+  private func scheduleIdleLocked() {
+    idleWork?.cancel()
+    let w = DispatchWorkItem { [weak self] in self?.stopActiveStream() }
+    idleWork = w; DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 12, execute: w)
+  }
+  func stopActiveStream() {
+    let (oldS, sem) = lock.sync { resetLocked(bumpGen: true) }
+    sem?.signal()
+    if let s = oldS { Task { try? await s.stopCapture() } }
+  }
+  func ensureFrame(_ t: CapTarget, scale: Double, maxW: Int?, allowStatic: Bool, warmOnly: Bool = false) -> (pb: CVPixelBuffer, cg: CGImage?, lw: Int, lh: Int, warmHit: Bool)? {
+    let eff = max(0.5, min(2.0, scale)), pfx = "\(t.key):", key = "\(pfx)\(ir(eff * 100))"
+    let curWin = t.wid != nil ? (t.rec ?? resolveWindowRecord(appName: nil, windowId: t.wid, pid: nil)) : nil
+    let prep: ((CVPixelBuffer, CGImage?, Int, Int, Bool)?, (SCStream?, DispatchSemaphore?, UInt64, DispatchSemaphore)?) = lock.sync {
+      lastUsedAt = nowT()
+      if stream != nil, let pb = latestPB,
+         ((allowStatic && (activeKey?.hasPrefix(pfx) ?? false)) || (activeKey == key && pxW >= max(1, min(maxW ?? Int.max, ir(Double(lw) * eff)) - 2))),
+         (t.wid == nil || (curWin.map { abs(ir($0.bounds.width) - lw) <= 1 && abs(ir($0.bounds.height) - lh) <= 1 } ?? false)) {
+        scheduleIdleLocked(); return ((pb, cachedCG, lw, lh, true), nil)
+      }
+      if warmOnly { return (nil, nil) }
+      let (oldS, prevSem) = resetLocked(bumpGen: true), sem = DispatchSemaphore(value: 0)
+      (activeKey, firstSem) = (key, sem); return (nil, (oldS, prevSem, gen, sem))
     }
-    func stream(_ s: SCStream, didOutputSampleBuffer sb: CMSampleBuffer, of type: SCStreamOutputType) {
-        guard type == .screen, CMSampleBufferIsValid(sb) else { return }
-        if let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[AnyHashable: Any]], let raw = atts.first?[SCStreamFrameInfo.status.rawValue as AnyHashable] as? Int, let st = SCFrameStatus(rawValue: raw), st != .complete { return }
-        guard let pb = CMSampleBufferGetImageBuffer(sb) else { return }
-        lock.lock(); var sem: DispatchSemaphore? = nil
-        if self.stream === s { latestPB = pb; cachedCG = nil; streamPxW = CVPixelBufferGetWidth(pb); sem = firstSem; firstSem = nil }
-        lock.unlock(); sem?.signal()
-    }
-    func stream(_ s: SCStream, didStopWithError error: Error) { lock.lock(); let sem = (self.stream === s) ? resetLocked(bumpGen: true).1 : nil; lock.unlock(); sem?.signal() }
-    private func scheduleIdleLocked() { idleWork?.cancel(); let w = DispatchWorkItem { [weak self] in self?.stopActiveStream() }; idleWork = w; DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 12, execute: w) }
-    func stopActiveStream() { lock.lock(); let (oldS, sem) = resetLocked(bumpGen: true); lock.unlock(); sem?.signal(); if let s = oldS { Task { try? await s.stopCapture() } } }
-    private func install(_ s: SCStream, gen g: UInt64, lw w: Int, lh h: Int, pxW: Int) -> Bool { lock.lock(); defer { lock.unlock() }; guard gen == g else { return false }; stream = s; lw = w; lh = h; streamPxW = pxW; return true }
-    private func isStillCurrent(_ s: SCStream, gen g: UInt64) -> Bool { lock.lock(); defer { lock.unlock() }; return gen == g && stream === s }
-    private func failStart(gen g: UInt64, sem: DispatchSemaphore) { lock.lock(); if gen == g { _ = resetLocked(bumpGen: false) }; lock.unlock(); sem.signal() }
-    private func canReuseLocked(pfx: String, key: String, eff: Double, maxWidth: Int?, allowStatic: Bool) -> Bool {
-        guard stream != nil, latestPB != nil else { return false }
-        if allowStatic, activeKey?.hasPrefix(pfx) ?? false { return true }
-        guard activeKey == key else { return false }
-        let wantW = min(maxWidth ?? Int.max, Int(round(Double(lw) * eff)))
-        return streamPxW >= max(1, wantW - 2)
-    }
-    func ensureFrame(windowId: Int?, winRec: WindowRecord?, displayIndex: Int, scale: Double, maxWidth: Int?, allowStatic: Bool) -> (pb: CVPixelBuffer, cg: CGImage?, lw: Int, lh: Int, warmHit: Bool)? {
-        let eff = max(0.5, min(2.0, scale)), pfx = windowId.map { "win:\($0):" } ?? "disp:\(displayIndex):", key = "\(pfx)\(Int(round(eff * 100)))"
-        let curWin = windowId != nil ? (winRec ?? resolveWindowRecord(appName: nil, windowId: windowId, pid: nil)) : nil
-        lock.lock(); lastUsedAt = CFAbsoluteTimeGetCurrent()
-        if canReuseLocked(pfx: pfx, key: key, eff: eff, maxWidth: maxWidth, allowStatic: allowStatic), let pb = latestPB {
-            if windowId == nil || (curWin.map { abs(Int(round($0.bounds.width)) - lw) <= 1 && abs(Int(round($0.bounds.height)) - lh) <= 1 } ?? false) {
-                let r = (pb, cachedCG, lw, lh, true); scheduleIdleLocked(); lock.unlock(); return r
-            }
+    if let hit = prep.0 { return hit }
+    guard let (oldS, prevSem, myGen, sem) = prep.1 else { return nil }
+    prevSem?.signal()
+    Task {
+      do {
+        if let os = oldS { try? await os.stopCapture() }
+        guard let (f, cfg, w, h) = try await SCFilters.build(t, scale: eff, maxW: (eff <= 1.05) ? 2560 : maxW) else {
+          self.lock.sync { if self.gen == myGen { _ = self.resetLocked(bumpGen: false) } }; sem.signal(); return
         }
-        let (oldS, prevSem) = resetLocked(bumpGen: true); activeKey = key; let myGen = gen, sem = DispatchSemaphore(value: 0); firstSem = sem
-        lock.unlock(); prevSem?.signal()
-        // Stream at full requested scale (capped at 2560px) so subsequent calls with smaller max_width reuse this warm stream without cold restarts.
-        let streamCap: Int? = (eff <= 1.05) ? 2560 : maxWidth
-        Task {
-            do {
-                if let os = oldS { try? await os.stopCapture() }
-                guard let (f, cfg, w, h) = try await buildSCFilter(windowId: windowId, displayIndex: displayIndex, scale: eff, maxWidth: streamCap) else { self.failStart(gen: myGen, sem: sem); return }
-                let ns = SCStream(filter: f, configuration: cfg, delegate: self); try ns.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.sampleQueue)
-                guard self.install(ns, gen: myGen, lw: w, lh: h, pxW: cfg.width) else { sem.signal(); return }
-                try await ns.startCapture()
-                if !self.isStillCurrent(ns, gen: myGen) { try? await ns.stopCapture() }
-            } catch { SCFilterCache.shared.evict(SCFilterCache.key(windowId: windowId, displayIndex: displayIndex)); self.failStart(gen: myGen, sem: sem) }
-        }
-        _ = sem.wait(timeout: .now() + (windowId != nil ? 0.5 : 0.8)); lock.lock()
-        if gen == myGen, let pb = latestPB { let r = (pb, cachedCG, lw, lh, false); scheduleIdleLocked(); lock.unlock(); return r }
-        let stale = (gen == myGen) ? resetLocked(bumpGen: true).0 : nil; lock.unlock()
-        if let ss = stale { Task { try? await ss.stopCapture() } }; return nil
+        let ns = SCStream(filter: f, configuration: cfg, delegate: self)
+        try ns.addStreamOutput(self, type: .screen, sampleHandlerQueue: self.sampleQ)
+        guard self.lock.sync({ guard self.gen == myGen else { return false }; (self.stream, self.lw, self.lh, self.pxW) = (ns, w, h, cfg.width); return true }) else { sem.signal(); return }
+        try await ns.startCapture()
+        if !self.lock.sync({ self.gen == myGen && self.stream === ns }) { try? await ns.stopCapture() }
+      } catch {
+        SCFilters.cache.remove(SCFilters.key(t))
+        self.lock.sync { if self.gen == myGen { _ = self.resetLocked(bumpGen: false) } }; sem.signal()
+      }
     }
-    func grabIfWarm(windowId: Int?, winRec: WindowRecord?, displayIndex: Int, scale: Double, maxWidth: Int?, allowStatic: Bool = false) -> (image: CGImage, lw: Int, lh: Int, warmHit: Bool)? {
-        let eff = max(0.5, min(2.0, scale)), pfx = windowId.map { "win:\($0):" } ?? "disp:\(displayIndex):", key = "\(pfx)\(Int(round(eff * 100)))"
-        let curWin = windowId != nil ? (winRec ?? resolveWindowRecord(appName: nil, windowId: windowId, pid: nil)) : nil
-        lock.lock()
-        guard canReuseLocked(pfx: pfx, key: key, eff: eff, maxWidth: maxWidth, allowStatic: allowStatic), let pb = latestPB else { lock.unlock(); return nil }
-        if windowId != nil && !(curWin.map { abs(Int(round($0.bounds.width)) - lw) <= 1 && abs(Int(round($0.bounds.height)) - lh) <= 1 } ?? false) { lock.unlock(); return nil }
-        let cached = cachedCG, w = lw, h = lh; lastUsedAt = CFAbsoluteTimeGetCurrent(); scheduleIdleLocked(); lock.unlock()
-        if let cg = cached { return (cg, w, h, true) }
-        var out: CGImage?; guard VTCreateCGImageFromCVPixelBuffer(pb, options: nil, imageOut: &out) == noErr, let img = out else { return nil }
-        lock.lock(); if latestPB === pb { cachedCG = img }; lock.unlock(); return (img, w, h, true)
+    _ = sem.wait(timeout: .now() + (t.wid != nil ? 0.5 : 0.8))
+    let res: ((CVPixelBuffer, CGImage?, Int, Int, Bool)?, SCStream?) = lock.sync {
+      if gen == myGen, let pb = latestPB { scheduleIdleLocked(); return ((pb, cachedCG, lw, lh, false), nil) }
+      return (nil, gen == myGen ? resetLocked(bumpGen: true).0 : nil)
     }
-    func grabImage(windowId: Int?, winRec: WindowRecord?, displayIndex: Int, scale: Double, maxWidth: Int?, allowStatic: Bool = false) -> (image: CGImage, lw: Int, lh: Int, warmHit: Bool)? {
-        guard let f = ensureFrame(windowId: windowId, winRec: winRec, displayIndex: displayIndex, scale: scale, maxWidth: maxWidth, allowStatic: allowStatic) else { return nil }
-        if let cg = f.cg { return (cg, f.lw, f.lh, f.warmHit) }
-        var out: CGImage?; guard VTCreateCGImageFromCVPixelBuffer(f.pb, options: nil, imageOut: &out) == noErr, let img = out else { return nil }
-        lock.lock(); if latestPB === f.pb { cachedCG = img }; lock.unlock(); return (img, f.lw, f.lh, f.warmHit)
-    }
-    func grabSample(windowId: Int?, winRec: WindowRecord?, displayIndex: Int, region: [String: Any]?) -> FrameSample? {
-        ensureFrame(windowId: windowId, winRec: winRec, displayIndex: displayIndex, scale: 1.0, maxWidth: nil, allowStatic: true).map {
-            FrameSample(dhash: computeDHashPixelBuffer($0.pb, lw: $0.lw, lh: $0.lh, region: region), exact: contentHashPixelBuffer($0.pb, lw: $0.lw, lh: $0.lh, region: region), pw: CVPixelBufferGetWidth($0.pb), ph: CVPixelBufferGetHeight($0.pb))
-        }
-    }
+    if let ss = res.1 { Task { try? await ss.stopCapture() } }
+    return res.0
+  }
+  func grabImage(_ t: CapTarget, scale: Double, maxW: Int?, allowStatic: Bool = false, warmOnly: Bool = false) -> (image: CGImage, lw: Int, lh: Int, warmHit: Bool)? {
+    guard let f = ensureFrame(t, scale: scale, maxW: maxW, allowStatic: allowStatic, warmOnly: warmOnly) else { return nil }
+    if let cg = f.cg { return (cg, f.lw, f.lh, f.warmHit) }
+    var out: CGImage?
+    guard VTCreateCGImageFromCVPixelBuffer(f.pb, options: nil, imageOut: &out) == noErr, let img = out else { return nil }
+    lock.sync { if latestPB === f.pb { cachedCG = img } }
+    return (img, f.lw, f.lh, f.warmHit)
+  }
 }
-/// Multi-agent warm stream pool: keeps up to 4 concurrent SCStreams (e.g. different app windows) alive without thrashing.
 @available(macOS 14.0, *)
-private final class WarmStreamManager: @unchecked Sendable {
-    static let shared = WarmStreamManager()
-    private let lock = NSLock(), maxSlots = 6
-    private var slots: [String: WarmStreamSlot] = [:]
-    var activeStreamCount: Int { lock.lock(); defer { lock.unlock() }; return slots.values.filter(\.isStreamActive).count }
-    var isStreamActive: Bool { activeStreamCount > 0 }
-    private func slotKey(windowId: Int?, displayIndex: Int) -> String { windowId.map { "win:\($0)" } ?? "disp:\(displayIndex)" }
-    private func slot(for key: String, create: Bool) -> WarmStreamSlot? {
-        lock.lock()
-        if let existing = slots[key] { lock.unlock(); return existing }
-        guard create else { lock.unlock(); return nil }
-        var evicted: WarmStreamSlot? = nil
-        if slots.count >= maxSlots, let oldest = slots.min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt }) {
-            evicted = slots.removeValue(forKey: oldest.key)
-        }
-        let s = WarmStreamSlot(); s.lastUsedAt = CFAbsoluteTimeGetCurrent(); slots[key] = s
-        lock.unlock(); evicted?.stopActiveStream(); return s
+final class WarmStreamManager: @unchecked Sendable {
+  static let shared = WarmStreamManager()
+  private let lock = NSLock()
+  private var slots: [String: WarmStreamSlot] = [:]
+  var activeStreamCount: Int { lock.sync { slots.values.filter(\.isStreamActive).count } }
+  func slot(for t: CapTarget, create: Bool) -> WarmStreamSlot? {
+    let (s, ev): (WarmStreamSlot?, WarmStreamSlot?) = lock.sync {
+      if let ex = slots[t.key] { return (ex, nil) }
+      guard create else { return (nil, nil) }
+      let old = slots.count >= 6 ? slots.min(by: { $0.value.lastUsedAt < $1.value.lastUsedAt }).flatMap({ slots.removeValue(forKey: $0.key) }) : nil
+      let ns = WarmStreamSlot(); ns.lastUsedAt = nowT(); slots[t.key] = ns; return (ns, old)
     }
-    func stopActiveStream() { lock.lock(); let all = Array(slots.values); slots.removeAll(); lock.unlock(); for s in all { s.stopActiveStream() } }
-    func grabIfWarm(windowId: Int?, winRec: WindowRecord?, displayIndex: Int, scale: Double, maxWidth: Int?, allowStatic: Bool = false) -> (image: CGImage, lw: Int, lh: Int, warmHit: Bool)? {
-        slot(for: slotKey(windowId: windowId, displayIndex: displayIndex), create: false)?.grabIfWarm(windowId: windowId, winRec: winRec, displayIndex: displayIndex, scale: scale, maxWidth: maxWidth, allowStatic: allowStatic)
-    }
-    func grabImage(windowId: Int?, winRec: WindowRecord?, displayIndex: Int, scale: Double, maxWidth: Int?, allowStatic: Bool = false) -> (image: CGImage, lw: Int, lh: Int, warmHit: Bool)? {
-        slot(for: slotKey(windowId: windowId, displayIndex: displayIndex), create: true)?.grabImage(windowId: windowId, winRec: winRec, displayIndex: displayIndex, scale: scale, maxWidth: maxWidth, allowStatic: allowStatic)
-    }
-    func grabSample(windowId: Int?, winRec: WindowRecord?, displayIndex: Int, region: [String: Any]?) -> FrameSample? {
-        slot(for: slotKey(windowId: windowId, displayIndex: displayIndex), create: true)?.grabSample(windowId: windowId, winRec: winRec, displayIndex: displayIndex, region: region)
-    }
+    ev?.stopActiveStream(); return s
+  }
+  func stopActiveStream() { lock.sync { let a = Array(slots.values); slots.removeAll(); return a }.forEach { $0.stopActiveStream() } }
 }
-private func captureCGImageViaScreencaptureFallback(windowId: Int?, winRec: WindowRecord?, displayIndex: Int, format: String, scale: Double) -> (image: CGImage, lw: Int, lh: Int)? {
-    let tmp = "\(NSTemporaryDirectory())mac-control-cap-\(UUID().uuidString).\(format == "png" ? "png" : "jpg")"; defer { try? FileManager.default.removeItem(atPath: tmp) }
-    var args = ["-x"]; if format != "png" { args += ["-t", "jpg"] }
-    if let wid = windowId { args += ["-o", "-l", "\(wid)"] } else if displayIndex > 1 { args += ["-D", "\(displayIndex)"] }; args.append(tmp)
-    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture"); p.arguments = args; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-    do { try p.run(); p.waitUntilExit() } catch { return nil }
-    guard p.terminationStatus == 0, let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: tmp) as CFURL, nil), let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
-    let dInfo = displayInfoForIndex(displayIndex), lw: Int, lh: Int
-    if let wid = windowId {
-        let rec = winRec ?? resolveWindowRecord(appName: nil, windowId: wid, pid: nil), ds = max(1.0, dInfo?.scale ?? 1.0)
-        lw = rec.map { max(1, Int(round($0.bounds.width))) } ?? max(1, Int(round(Double(cgImg.width) / ds)))
-        lh = rec.map { max(1, Int(round($0.bounds.height))) } ?? max(1, Int(round(Double(cgImg.height) / ds)))
-    } else {
-        lw = Int(round((dInfo.map { Double($0.bounds.width) }) ?? Double(cgImg.width))); lh = Int(round((dInfo.map { Double($0.bounds.height) }) ?? Double(cgImg.height)))
-    }
-    var finalImg = cgImg
-    if windowId == nil && scale <= 1.05 && cgImg.width > lw && lw > 0 && lh > 0, let ctx = makeBGRXContext(lw, lh) {
-        ctx.interpolationQuality = .medium; ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: lw, height: lh)); if let s = ctx.makeImage() { finalImg = s }
-    }
-    return (finalImg, lw, lh)
-}
-private func captureRawCGImage(windowId: Int?, winRec: WindowRecord?, displayIndex: Int, format: String, scale: Double, maxWidth: Int? = nil, allowStatic: Bool = false, preferWarm: Bool = false) -> (image: CGImage, lw: Int, lh: Int, backend: String)? {
-    let targetKey = windowId.map { "win:\($0)" } ?? "disp:\(displayIndex)"
-    let now = CFAbsoluteTimeGetCurrent()
-    gStateLock.lock()
-    let isRepeat = gLastCapAtByTarget[targetKey].map { (now - $0) < 6.0 } ?? false
-    let globalCooling = (now < gSckGlobalCooldownUntil)
-    let streamCooling = globalCooling || (gStreamCooldownByTarget[targetKey].map { now < $0 } ?? false)
+func captureRawCGImage(_ t: CapTarget, format: String, scale: Double, maxW: Int? = nil, allowStatic: Bool = false, preferWarm: Bool = false) -> (image: CGImage, lw: Int, lh: Int, backend: String)? {
+  let now = nowT(), (isRepeat, globalCooling, streamCooling) = withStateLock { () -> (Bool, Bool, Bool) in
+    let rep = gLastCapAtByTarget[t.key].map { (now - $0) < 6.0 } ?? false, gc = now < gSckGlobalCooldownUntil
     if gLastCapAtByTarget.count >= 16 { gLastCapAtByTarget = gLastCapAtByTarget.filter { (now - $0.value) < 6.0 } }
-    gLastCapAtByTarget[targetKey] = now
-    gStateLock.unlock()
-    if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess(), !globalCooling {
-        if let w = WarmStreamManager.shared.grabIfWarm(windowId: windowId, winRec: winRec, displayIndex: displayIndex, scale: scale, maxWidth: maxWidth, allowStatic: allowStatic) { return (w.image, w.lw, w.lh, "scstream_warm") }
-        if (preferWarm || isRepeat) && !streamCooling {
-            if let w = WarmStreamManager.shared.grabImage(windowId: windowId, winRec: winRec, displayIndex: displayIndex, scale: scale, maxWidth: maxWidth, allowStatic: allowStatic) { return (w.image, w.lw, w.lh, w.warmHit ? "scstream_warm" : "scstream_cold") }
-            markStreamCooldown(targetKey)
-        }
-        let box = CaptureBox(), sem = DispatchSemaphore(value: 0)
-        Task {
-            for _ in 0..<2 {
-                if let (f, cfg, lw, lh) = try? await buildSCFilter(windowId: windowId, displayIndex: displayIndex, scale: scale, maxWidth: maxWidth), let img = try? await SCScreenshotManager.captureImage(contentFilter: f, configuration: cfg) { box.image = img; box.lw = lw; box.lh = lh; break }
-                SCFilterCache.shared.evict(SCFilterCache.key(windowId: windowId, displayIndex: displayIndex))
-            }
-            sem.signal()
-        }
-        if sem.wait(timeout: .now() + 1.0) != .timedOut, let img = box.image { return (img, box.lw, box.lh, "screencapturekit") }
-        if windowId == nil { gStateLock.lock(); gSckGlobalCooldownUntil = CFAbsoluteTimeGetCurrent() + 60.0; gStateLock.unlock() }
-        else { markStreamCooldown(targetKey) }
+    gLastCapAtByTarget[t.key] = now
+    return (rep, gc, gc || (gStreamCooldownByTarget[t.key].map { now < $0 } ?? false))
+  }
+  if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess(), !globalCooling {
+    if let w = WarmStreamManager.shared.slot(for: t, create: false)?.grabImage(t, scale: scale, maxW: maxW, allowStatic: allowStatic, warmOnly: true) { return (w.image, w.lw, w.lh, "scstream_warm") }
+    if (preferWarm || isRepeat) && !streamCooling {
+      if let w = WarmStreamManager.shared.slot(for: t, create: true)?.grabImage(t, scale: scale, maxW: maxW, allowStatic: allowStatic) { return (w.image, w.lw, w.lh, w.warmHit ? "scstream_warm" : "scstream_cold") }
+      markStreamCooldown(t.key)
     }
-    return captureCGImageViaScreencaptureFallback(windowId: windowId, winRec: winRec, displayIndex: displayIndex, format: format, scale: scale).map { ($0.image, $0.lw, $0.lh, "screencapture") }
+    let box = CaptureBox(), sem = DispatchSemaphore(value: 0)
+    Task {
+      for _ in 0..<2 {
+        if let (f, cfg, lw, lh) = try? await SCFilters.build(t, scale: scale, maxW: maxW), let img = try? await SCScreenshotManager.captureImage(contentFilter: f, configuration: cfg) {
+          (box.image, box.lw, box.lh) = (img, lw, lh); break
+        }
+        SCFilters.cache.remove(SCFilters.key(t))
+      }
+      sem.signal()
+    }
+    if sem.wait(timeout: .now() + 1.0) != .timedOut, let img = box.image { return (img, box.lw, box.lh, "screencapturekit") }
+    if t.wid == nil { withStateLock { gSckGlobalCooldownUntil = nowT() + 60.0 } } else { markStreamCooldown(t.key) }
+  }
+  let tmp = "\(NSTemporaryDirectory())mac-control-cap-\(UUID().uuidString).\(format == "png" ? "png" : "jpg")"
+  defer { try? fm.removeItem(atPath: tmp) }
+  let args = ["-x"] + (format != "png" ? ["-t", "jpg"] : []) + (t.wid.map { ["-o", "-l", "\($0)"] } ?? (t.disp > 1 ? ["-D", "\(t.disp)"] : [])) + [tmp]
+  guard runProcess("/usr/sbin/screencapture", args) == 0, let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: tmp) as CFURL, nil), let cgImg = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+  let dInfo = displayInfo(t.disp), lw: Int, lh: Int
+  if let wid = t.wid {
+    let rec = t.rec ?? resolveWindowRecord(appName: nil, windowId: wid, pid: nil), ds = max(1.0, dInfo?.scale ?? 1.0)
+    (lw, lh) = (rec.map { max(1, ir($0.bounds.width)) } ?? max(1, ir(Double(cgImg.width) / ds)), rec.map { max(1, ir($0.bounds.height)) } ?? max(1, ir(Double(cgImg.height) / ds)))
+  } else { (lw, lh) = (ir((dInfo.map { Double($0.bounds.width) }) ?? Double(cgImg.width)), ir((dInfo.map { Double($0.bounds.height) }) ?? Double(cgImg.height))) }
+  var finalImg = cgImg
+  if t.wid == nil && scale <= 1.05 && cgImg.width > lw && lw > 0 && lh > 0, let ctx = makeBGRXContext(lw, lh) {
+    ctx.interpolationQuality = .medium; ctx.draw(cgImg, in: CGRect(x: 0, y: 0, width: lw, height: lh))
+    if let s = ctx.makeImage() { finalImg = s }
+  }
+  return (finalImg, lw, lh, "screencapture")
 }
 
-// MARK: - Accessibility Tree, Batch IPC & Actions
-private let _interactiveRoles: Set<String> = ["AXButton","AXTextField","AXTextArea","AXSecureTextField","AXCheckBox","AXRadioButton","AXPopUpButton","AXComboBox","AXMenuItem","AXMenuButton","AXLink","AXTab","AXSlider","AXDisclosureTriangle","AXSwitch","AXIncrementor","AXSegmentedControl","AXCell","AXRow","AXStaticText"]
-private let _valueBearingRoles: Set<String> = ["AXTextField","AXTextArea","AXComboBox","AXStaticText","AXSlider","AXCheckBox","AXRadioButton","AXSwitch","AXPopUpButton","AXIncrementor","AXCell"]
-private let _containerRoles: Set<String> = ["AXWindow","AXGroup","AXScrollArea","AXSplitGroup","AXLayoutArea","AXToolbar","AXWebArea","AXGenericElement","AXList","AXTable","AXOutline","AXColumn","AXScrollBar","AXSplitter","AXImage","AXHeading"]
-private let _visibleChildRoles: Set<String> = ["AXScrollArea","AXTable","AXOutline","AXList"]
-private let _batchAxAttrs: CFArray = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute, kAXFocusedAttribute, kAXPositionAttribute, kAXSizeAttribute] as CFArray
-private let _batchAxAttrsWithKids: CFArray = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute, kAXFocusedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXChildrenAttribute] as CFArray
-private let _destructiveKeywords = ["永久删除","彻底删除","立即删除","清空废纸篓","清倒废纸篓","确认支付","立即付款","确认转账","抹掉所有","恢复出厂","格式化磁盘","注销账号","删除账号","delete permanently","permanently delete","delete immediately","empty trash","empty bin","confirm payment","pay now","erase all","factory reset","format disk","delete account","deactivate account"]
-private let _electronHints = ["chrome","chromium","edge","arc","brave","vivaldi","opera","electron","obsidian","vscode","code","cursor","slack","discord","notion","feishu","lark","wechat","dingtalk","figma","linear","spotify"]
-private let _foldableRoles: Set<String> = ["AXButton","AXMenuItem","AXLink","AXTab","AXCheckBox","AXRadioButton","AXPopUpButton","AXSwitch","AXRow","AXCell"]
-private let _prunableEmptyRoles: Set<String> = ["AXRow","AXCell","AXStaticText"]
-private func isChromiumOrElectron(pid: Int32) -> Bool {
-    guard let app = NSRunningApplication(processIdentifier: pid) else { return false }
-    let hay = "\((app.bundleIdentifier ?? "").lowercased()) \((app.localizedName ?? "").lowercased())"
-    return _electronHints.contains(where: { hay.contains($0) })
-}
+let _interactiveRoles: Set<String> = ["AXButton", "AXTextField", "AXTextArea", "AXSecureTextField", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXComboBox", "AXMenuItem", "AXMenuButton", "AXLink", "AXTab", "AXSlider", "AXDisclosureTriangle", "AXSwitch", "AXIncrementor", "AXSegmentedControl", "AXCell", "AXRow", "AXStaticText"]
+let _valueRoles: Set<String> = ["AXTextField", "AXTextArea", "AXComboBox", "AXStaticText", "AXSlider", "AXCheckBox", "AXRadioButton", "AXSwitch", "AXPopUpButton", "AXIncrementor", "AXCell"]
+let _containerRoles: Set<String> = ["AXWindow", "AXGroup", "AXScrollArea", "AXSplitGroup", "AXLayoutArea", "AXToolbar", "AXWebArea", "AXGenericElement", "AXList", "AXTable", "AXOutline", "AXColumn", "AXScrollBar", "AXSplitter", "AXImage", "AXHeading"]
+let _visChildRoles: Set<String> = ["AXScrollArea", "AXTable", "AXOutline", "AXList"], _foldRoles: Set<String> = ["AXButton", "AXMenuItem", "AXLink", "AXTab", "AXCheckBox", "AXRadioButton", "AXPopUpButton", "AXSwitch", "AXRow", "AXCell"], _emptyRoles: Set<String> = ["AXRow", "AXCell", "AXStaticText"]
+let _electronHints = ["chrome", "chromium", "edge", "arc", "brave", "vivaldi", "opera", "electron", "obsidian", "vscode", "code", "cursor", "slack", "discord", "notion", "feishu", "lark", "wechat", "dingtalk", "figma", "linear", "spotify"]
+let _destructiveKeywords = ["永久删除", "彻底删除", "立即删除", "清空废纸篓", "清倒废纸篓", "确认支付", "立即付款", "确认转账", "抹掉所有", "恢复出厂", "格式化磁盘", "注销账号", "删除账号", "delete permanently", "permanently delete", "delete immediately", "empty trash", "empty bin", "confirm payment", "pay now", "erase all", "factory reset", "format disk", "delete account", "deactivate account"]
+let _shortRoleMap = ["AXStaticText": "Text", "AXPopUpButton": "PopUp", "AXRadioButton": "Radio", "AXTextField": "TextField", "AXTextArea": "TextArea", "AXComboBox": "ComboBox"]
+let _walkAttrs = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute, kAXFocusedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXValueAttribute] as CFArray
+let _walkAttrsKids = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute, kAXFocusedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXValueAttribute, kAXChildrenAttribute, kAXVisibleChildrenAttribute] as CFArray
+
 @discardableResult
-private func enableManualAccessibilityIfNeeded(appEl: AXUIElement, pid: Int32) -> Bool {
-    gStateLock.lock(); let already = gManualAxPids.contains(pid); if !already { if gManualAxPids.count > 128 { gManualAxPids.removeAll() }; gManualAxPids.insert(pid) }; gStateLock.unlock()
-    if already { return true }
-    let e1 = AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-    let e2 = AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue)
-    return e1 == .success || e2 == .success
+func enableManualAx(_ appEl: AXUIElement, pid: Int32) -> Bool {
+  if withStateLock({ if gManualAxPids.contains(pid) { return true }; if gManualAxPids.count > 128 { gManualAxPids.removeAll() }; gManualAxPids.insert(pid); return false }) { return true }
+  return AXUIElementSetAttributeValue(appEl, "AXManualAccessibility" as CFString, kCFBooleanTrue) == .success
+    || AXUIElementSetAttributeValue(appEl, "AXEnhancedUserInterface" as CFString, kCFBooleanTrue) == .success
 }
-private final class AxStore {
-    private var refs: [String: AXUIElement] = [:], snapPid: Int32 = 0, snapWinTitle: String? = nil
-    private var lastObsKey = "", lastObsLines: [String] = [], lastObsText: [String] = []
-    private let lock = NSLock()
-    func replaceSnapshot(_ map: [String: AXUIElement], pid: Int32, windowTitle: String?) { lock.lock(); refs = map; snapPid = pid; snapWinTitle = windowTitle; lock.unlock() }
-    func get(_ ref: String, expectedPid: Int32? = nil) -> AXUIElement? { lock.lock(); defer { lock.unlock() }; if let ep = expectedPid, ep > 0, snapPid > 0, ep != snapPid { return nil }; return refs[ref] }
-    func matches(pid: Int32?, windowTitle: String?) -> Bool { lock.lock(); defer { lock.unlock() }; guard let p = pid, p > 0, !refs.isEmpty else { return false }; return snapPid == p && snapWinTitle == windowTitle }
-    func seedObservation(key: String, lines: [String], screenText: [String]?) {
-        lock.lock(); lastObsKey = key; lastObsLines = lines; if let st = screenText { lastObsText = st } else if lastObsKey != key { lastObsText = [] }; lock.unlock()
+final class AxStore {
+  private var refs: [String: AXUIElement] = [:], snapPid: Int32 = 0, snapWin: String? = nil, lastObsKey = "", lastObsLines: [String] = [], lastObsText: [String] = []
+  private let lock = NSLock()
+  var count: Int { lock.sync { refs.count } }
+  var target: (pid: Int32, windowTitle: String?) { lock.sync { (snapPid, snapWin) } }
+  func replaceSnapshot(_ map: [String: AXUIElement], pid: Int32, windowTitle: String?) { lock.sync { (refs, snapPid, snapWin) = (map, pid, windowTitle) } }
+  func get(_ ref: String, expectedPid: Int32? = nil) -> AXUIElement? { lock.sync { (expectedPid.map { $0 > 0 && snapPid > 0 && $0 != snapPid } ?? false) ? nil : refs[ref] } }
+  func matches(pid: Int32?, windowTitle: String?) -> Bool { lock.sync { pid.map { $0 > 0 && !refs.isEmpty && snapPid == $0 && snapWin == windowTitle } ?? false } }
+  func seedObservation(key: String, lines: [String], screenText: [String]?) {
+    lock.sync {
+      let changed = (lastObsKey != key)
+      (lastObsKey, lastObsLines) = (key, lines)
+      if let st = screenText { lastObsText = st } else if changed { lastObsText = [] }
     }
-    func diffAndUpdateObservation(key: String, lines: [String], screenText: [String]?) -> (isDiff: Bool, addedLines: [String], removedLines: [String], unchangedLines: Int, addedText: [String]?, removedText: [String]?, unchangedText: Int) {
-        lock.lock(); defer { lock.unlock() }
-        let sameTarget = (key == lastObsKey) && (!lastObsLines.isEmpty || !lastObsText.isEmpty)
-        let prevLines = lastObsLines, prevText = lastObsText
-        lastObsKey = key; lastObsLines = lines; if let st = screenText { lastObsText = st } else if !sameTarget { lastObsText = [] }
-        guard sameTarget else { return (false, lines, [], 0, screenText, nil, 0) }
-        let lineDiff = computeCompactLineDiff(prev: prevLines, cur: lines, stripRef: true)
-        if let st = screenText {
-            let txtDiff = computeCompactLineDiff(prev: prevText, cur: st, stripRef: false)
-            return (true, lineDiff.added, lineDiff.removed, lineDiff.unchanged, txtDiff.added, txtDiff.removed, txtDiff.unchanged)
-        }
-        return (true, lineDiff.added, lineDiff.removed, lineDiff.unchanged, nil, nil, 0)
+  }
+  func diffAndUpdate(key: String, lines: [String], screenText: [String]?) -> (isDiff: Bool, addL: [String], remL: [String], uncL: Int, addT: [String]?, remT: [String]?, uncT: Int) {
+    lock.sync {
+      let same = (key == lastObsKey) && (!lastObsLines.isEmpty || !lastObsText.isEmpty), prevL = lastObsLines, prevT = lastObsText
+      (lastObsKey, lastObsLines) = (key, lines)
+      if let st = screenText { lastObsText = st } else if !same { lastObsText = [] }
+      guard same else { return (false, lines, [], 0, screenText, nil, 0) }
+      let ld = computeCompactLineDiff(prev: prevL, cur: lines, stripRef: true)
+      guard let st = screenText else { return (true, ld.added, ld.removed, ld.unchanged, nil, nil, 0) }
+      let td = computeCompactLineDiff(prev: prevT, cur: st, stripRef: false)
+      return (true, ld.added, ld.removed, ld.unchanged, td.added, td.removed, td.unchanged)
     }
-    var count: Int { lock.lock(); defer { lock.unlock() }; return refs.count }
-    var target: (pid: Int32, windowTitle: String?) { lock.lock(); defer { lock.unlock() }; return (snapPid, snapWinTitle) }
+  }
 }
-private func axLineSignature(_ line: String, stripRef: Bool) -> String {
-    guard stripRef, line.hasPrefix("e"), let sp = line.firstIndex(of: " ") else { return line }
-    return String(line[line.index(after: sp)...])
+func axLineSig(_ line: String, _ stripRef: Bool) -> String {
+  if stripRef && line.hasPrefix("e"), let sp = line.firstIndex(of: " ") { return String(line[line.index(after: sp)...]) }
+  return line
 }
-private func computeCompactLineDiff(prev: [String], cur: [String], stripRef: Bool) -> (added: [String], removed: [String], unchanged: Int) {
-    var prevCounts: [String: Int] = [:]
-    for p in prev { prevCounts[axLineSignature(p, stripRef: stripRef), default: 0] += 1 }
-    var added: [String] = [], unchanged = 0, curCounts: [String: Int] = [:]
-    for c in cur {
-        let sig = axLineSignature(c, stripRef: stripRef)
-        curCounts[sig, default: 0] += 1
-        if let rem = prevCounts[sig], rem > 0 { prevCounts[sig] = rem - 1; unchanged += 1 } else { added.append(c) }
-    }
-    var removed: [String] = []
-    for p in prev {
-        let sig = axLineSignature(p, stripRef: stripRef)
-        if let rem = curCounts[sig], rem > 0 { curCounts[sig] = rem - 1 } else { removed.append(p) }
-    }
-    return (added, removed, unchanged)
+func computeCompactLineDiff(prev: [String], cur: [String], stripRef: Bool) -> (added: [String], removed: [String], unchanged: Int) {
+  var prevC: [String: Int] = [:], curC: [String: Int] = [:], added: [String] = [], removed: [String] = [], unchanged = 0
+  for p in prev { prevC[axLineSig(p, stripRef), default: 0] += 1 }
+  for c in cur {
+    let s = axLineSig(c, stripRef); curC[s, default: 0] += 1
+    if let r = prevC[s], r > 0 { (prevC[s], unchanged) = (r - 1, unchanged + 1) } else { added.append(c) }
+  }
+  for p in prev { let s = axLineSig(p, stripRef); if let r = curC[s], r > 0 { curC[s] = r - 1 } else { removed.append(p) } }
+  return (added, removed, unchanged)
 }
-private func shortAxRole(_ role: String) -> String {
-    switch role {
-    case "AXStaticText": return "Text"
-    case "AXPopUpButton": return "PopUp"
-    case "AXRadioButton": return "Radio"
-    case "AXTextField": return "TextField"
-    case "AXTextArea": return "TextArea"
-    case "AXComboBox": return "ComboBox"
-    default: return role.hasPrefix("AX") ? String(role.dropFirst(2)) : role
-    }
-}
-private func formatAxLine(_ node: [String: Any]) -> String {
-    let ref = (node["ref"] as? String) ?? "", role = shortAxRole((node["role"] as? String) ?? "")
-    let title = (node["title"] as? String) ?? (node["description"] as? String)
-    let val = node["value"] as? String
-    var parts: [String] = []
-    if !ref.isEmpty { parts.append(ref) }
-    if !role.isEmpty { parts.append(role) }
-    if let t = title, !t.isEmpty { parts.append("\"\(t.replacingOccurrences(of: "\"", with: "'"))\"") }
-    if let v = val, !v.isEmpty, v != title { parts.append("=\(v.count > 48 ? String(v.prefix(47)) + "…" : v)") }
-    if let cx = node["cx"] as? Int, let cy = node["cy"] as? Int { parts.append("@\(cx),\(cy)") }
-    if (node["focused"] as? Bool) == true { parts.append("[focused]") }
-    if (node["enabled"] as? Bool) == false { parts.append("[disabled]") }
-    return parts.joined(separator: " ")
-}
-private func formatAxLines(_ nodes: [[String: Any]]) -> [String] { nodes.map(formatAxLine) }
-private func axAttr(_ el: AXUIElement, _ a: String) -> AnyObject? { var v: AnyObject?; return AXUIElementCopyAttributeValue(el, a as CFString, &v) == .success ? v : nil }
-private func axStr(_ el: AXUIElement, _ a: String) -> String? { let v = axAttr(el, a); return (v as? String) ?? (v as? NSNumber)?.stringValue }
-private func axFrame(_ pObj: AnyObject?, _ sObj: AnyObject?) -> [String: Int]? {
-    guard let po = pObj, let so = sObj, CFGetTypeID(po) == AXValueGetTypeID(), CFGetTypeID(so) == AXValueGetTypeID() else { return nil }
-    let pav = po as! AXValue, sav = so as! AXValue
-    var p = CGPoint.zero, s = CGSize.zero
-    guard AXValueGetType(pav) == .cgPoint, AXValueGetType(sav) == .cgSize, AXValueGetValue(pav, .cgPoint, &p), AXValueGetValue(sav, .cgSize, &s) else { return nil }
-    return ["x": Int(round(p.x)), "y": Int(round(p.y)), "w": Int(round(s.width)), "h": Int(round(s.height))]
-}
-private func axActions(_ el: AXUIElement) -> [String] { var n: CFArray?; return (AXUIElementCopyActionNames(el, &n) == .success ? n as? [String] : nil) ?? [] }
-private func fetchBatchAx(_ el: AXUIElement, includeChildren: Bool = false) -> (role: String, subrole: String, title: String?, desc: String?, enabled: Bool?, focused: Bool?, frame: [String: Int]?, children: [AXUIElement]?) {
-    var cfVals: CFArray?
-    if AXUIElementCopyMultipleAttributeValues(el, includeChildren ? _batchAxAttrsWithKids : _batchAxAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &cfVals) == .success, let a = cfVals as? [AnyObject], a.count >= 8 {
-        return ((a[0] as? String) ?? "", (a[1] as? String) ?? "", (a[2] as? String) ?? (a[2] as? NSNumber)?.stringValue, (a[3] as? String) ?? (a[3] as? NSNumber)?.stringValue,
-                (a[4] as? NSNumber)?.boolValue, (a[5] as? NSNumber)?.boolValue, axFrame(a[6], a[7]), (includeChildren && a.count >= 9) ? (a[8] as? [AXUIElement]) : nil)
-    }
-    return (axStr(el, kAXRoleAttribute) ?? "", axStr(el, kAXSubroleAttribute) ?? "", axStr(el, kAXTitleAttribute), axStr(el, kAXDescriptionAttribute),
-            (axAttr(el, kAXEnabledAttribute) as? NSNumber)?.boolValue, (axAttr(el, kAXFocusedAttribute) as? NSNumber)?.boolValue,
-            axFrame(axAttr(el, kAXPositionAttribute), axAttr(el, kAXSizeAttribute)), includeChildren ? (axAttr(el, kAXChildrenAttribute) as? [AXUIElement]) : nil)
-}
-private struct AxNode { var role = "", subrole = "", title: String?, desc: String?, enabled: Bool?, focused: Bool?, frame: [String: Int]?, value: String?, children: [AXUIElement]?, visibleChildren: [AXUIElement]? }
-private let _walkAttrs = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute, kAXFocusedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXValueAttribute] as CFArray
-private let _walkAttrsWithKids = [kAXRoleAttribute, kAXSubroleAttribute, kAXTitleAttribute, kAXDescriptionAttribute, kAXEnabledAttribute, kAXFocusedAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXValueAttribute, kAXChildrenAttribute, kAXVisibleChildrenAttribute] as CFArray
-private func fetchAxNode(_ el: AXUIElement, kids: Bool) -> AxNode {
-    func s(_ v: AnyObject?) -> String? { (v as? String) ?? (v as? NSNumber)?.stringValue }
-    var cf: CFArray?, n = AxNode()
-    if AXUIElementCopyMultipleAttributeValues(el, kids ? _walkAttrsWithKids : _walkAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &cf) == .success, let a = cf as? [AnyObject], a.count >= 9 {
-        n = AxNode(role: (a[0] as? String) ?? "", subrole: (a[1] as? String) ?? "", title: s(a[2]), desc: s(a[3]), enabled: (a[4] as? NSNumber)?.boolValue, focused: (a[5] as? NSNumber)?.boolValue, frame: axFrame(a[6], a[7]), value: s(a[8]), children: kids && a.count > 9 ? (a[9] as? [AXUIElement]) : nil, visibleChildren: kids && a.count > 10 ? (a[10] as? [AXUIElement]) : nil)
-    } else {
-        let at = fetchBatchAx(el, includeChildren: kids)
-        n = AxNode(role: at.role, subrole: at.subrole, title: at.title, desc: at.desc, enabled: at.enabled, focused: at.focused, frame: at.frame, value: nil, children: at.children, visibleChildren: nil)
-        if at.role != "AXSecureTextField" && at.subrole != "AXSecureTextField" { n.value = axStr(el, kAXValueAttribute) }
-    }
-    if n.role == "AXSecureTextField" || n.subrole == "AXSecureTextField" { n.value = nil }
-    return n
-}
-private func collectAxTree(pid: Int32, windowTitle: String?, query: String?, maxDepth: Int, maxNodes: Int, interactiveOnly: Bool, includeActions: Bool = true) -> (nodes: [[String: Any]], map: [String: AXUIElement], manualAx: Bool) {
-    let appEl = AXUIElementCreateApplication(pid); AXUIElementSetMessagingTimeout(appEl, 0.5)
-    var manualAx = false
-    if isChromiumOrElectron(pid: pid) { manualAx = enableManualAccessibilityIfNeeded(appEl: appEl, pid: pid) }
-    func runWalk() -> ([[String: Any]], [String: AXUIElement]) {
-        var roots: [AXUIElement] = [appEl]
-        if let wins = axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty {
-            if let wt = windowTitle?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !wt.isEmpty {
-                let m = wins.filter { (axStr($0, kAXTitleAttribute) ?? "").lowercased().contains(wt) }; roots = m.isEmpty ? [wins[0]] : m
-            } else { roots = Array(wins.prefix(3)) }
-        }
-        let qn = query?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "", hardMax = min(maxNodes, 500)
-        var nodes: [[String: Any]] = [], map: [String: AXUIElement] = [:], nextId = 1
-        func walk(_ el: AXUIElement, depth: Int, prefetched: AxNode? = nil) {
-            if nodes.count >= hardMax || depth > maxDepth { return }
-            let wantKids = depth < maxDepth, at = prefetched ?? fetchAxNode(el, kids: wantKids), role = at.role
-            var title = clipStr(at.title), kidNodes: [AxNode] = []; let desc = clipStr(at.desc)
-            let isSec = (role == "AXSecureTextField") || (at.subrole == "AXSecureTextField")
-            let valStr: String? = isSec ? "[REDACTED]" : ((!isSec && (_valueBearingRoles.contains(role) || (!qn.isEmpty && !_containerRoles.contains(role)))) ? clipStr(at.value, limit: 100) : nil)
-            if title == nil && desc == nil && _foldableRoles.contains(role), let kids = at.children {
-                for c in kids.prefix(4) {
-                    let k = fetchAxNode(c, kids: depth + 1 < maxDepth); kidNodes.append(k)
-                    if k.role == "AXStaticText", let t = clipStr(k.value ?? k.title) { title = t; break }
-                }
-            }
-            let hasTxt = (title != nil || desc != nil || valStr != nil)
-            let matchQ = qn.isEmpty || (title?.lowercased().contains(qn) ?? false) || (desc?.lowercased().contains(qn) ?? false) || (valStr?.lowercased().contains(qn) ?? false) || role.lowercased().contains(qn)
-            let acts = (includeActions && !(role == "AXStaticText" && hasTxt) && !(interactiveOnly && qn.isEmpty && _containerRoles.contains(role)) && (qn.isEmpty || matchQ)) ? axActions(el) : []
-            let nonEmptyShell = !(_prunableEmptyRoles.contains(role) && !hasTxt)
-            let keep = !qn.isEmpty ? (matchQ && (hasTxt || !acts.isEmpty || !interactiveOnly)) : (interactiveOnly ? (nonEmptyShell && ((_interactiveRoles.contains(role) && (hasTxt || !acts.isEmpty)) || (!acts.isEmpty && role != "AXWindow"))) : true)
-            if keep {
-                let ref = "e\(nextId)"; nextId += 1; map[ref] = el
-                var item: [String: Any] = ["ref": ref, "role": role]
-                if let t = title { item["title"] = t }; if let d = desc { item["description"] = d }; if let v = valStr { item["value"] = v }
-                if let en = at.enabled { item["enabled"] = en }; if let f = at.focused { item["focused"] = f }
-                if let fr = at.frame { item["frame"] = fr; if let fx = fr["x"], let fy = fr["y"], let fw = fr["w"], let fh = fr["h"], fw > 0, fh > 0 { item["cx"] = fx + fw / 2; item["cy"] = fy + fh / 2 } }
-                if !acts.isEmpty { item["actions"] = acts }
-                nodes.append(item)
-            }
-            if wantKids && nodes.count < hardMax {
-                for (i, child) in ((_visibleChildRoles.contains(role) ? at.visibleChildren : nil) ?? at.children ?? []).enumerated() {
-                    if nodes.count >= hardMax { break }; walk(child, depth: depth + 1, prefetched: i < kidNodes.count ? kidNodes[i] : nil)
-                }
-            }
-        }
-        for r in roots { if nodes.count >= hardMax { break }; walk(r, depth: 0) }
-        return (nodes, map)
-    }
-    var (nodes, map) = runWalk()
-    gStateLock.lock(); let optedIn = gManualAxPids.contains(pid); gStateLock.unlock()
-    if nodes.count < min(3, maxNodes) && !manualAx && !optedIn && enableManualAccessibilityIfNeeded(appEl: appEl, pid: pid) {
-        manualAx = true; Thread.sleep(forTimeInterval: 0.06); (nodes, map) = runWalk()
-    }
-    return (nodes, map, manualAx)
-}
-
-// MARK: - Destructive Confirm Gate & Shared Helpers
-private typealias ToolRes = (ok: Bool, info: [String: Any], error: String?)
-private func abortResult() -> ToolRes { (false, ["ok": false, "aborted": true], "Aborted by user double-Esc kill switch (call status(clear_abort: true) to resume)") }
-private func destructiveTextHaystack(_ el: AXUIElement, at: (role: String, subrole: String, title: String?, desc: String?, enabled: Bool?, focused: Bool?, frame: [String: Int]?, children: [AXUIElement]?)) -> (haystack: String, label: String) {
-    var parts: [String] = []
-    for s in [at.title, at.desc, axStr(el, kAXHelpAttribute), (at.role == "AXSecureTextField" || at.subrole == "AXSecureTextField") ? nil : axStr(el, kAXValueAttribute)] {
-        if let t = s?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { parts.append(t) }
-    }
-    for c in (at.children ?? (axAttr(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []).prefix(6) where axStr(c, kAXRoleAttribute) == "AXStaticText" {
-        if let t = (axStr(c, kAXValueAttribute) ?? axStr(c, kAXTitleAttribute))?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty { parts.append(t) }
-    }
-    return (parts.joined(separator: " ").lowercased(), clipStr(parts.first) ?? at.role)
-}
-private func runConfirmGate(label: String, detail: String, action: String, frame: [String: Int]?, allowLlmConfirm: Bool, ctx: ClientContext) -> ToolRes? {
-    if allowLlmConfirm { return nil }
-    let cid = String(UUID().uuidString.prefix(8)).lowercased(), timeoutSec = min(60, max(0.2, ctx.envConfirmTimeoutSec ?? 20))
-    var gateEv: [String: Any] = ["event": "confirm_gate", "confirmId": cid, "title": label, "detail": detail, "duration": timeoutSec]
-    if let fr = frame, let fx = fr["x"], let fy = fr["y"], let fw = fr["w"], let fh = fr["h"] { gateEv["x"] = Double(fx); gateEv["y"] = Double(fy); gateEv["w"] = Double(fw); gateEv["h"] = Double(fh) }
-    let decPath = "\(gCacheDir)/confirm-\(cid).json"; unlink(decPath)
-    func deny(_ extra: [String: Any], _ msg: String) -> ToolRes {
-        var info: [String: Any] = ["ok": false, "needsPhysicalConfirmation": true, "action": action, "elementTitle": label]
-        for (k, v) in extra { info[k] = v }; return (false, info, msg)
-    }
-    guard (ctx.envConfirmGate ?? true) && emitHudEvent(gateEv, ctx: ctx, ensureRunning: true, waitSocketMs: 150) else {
-        return deny(["needsConfirmation": true, "hint": "High-risk destructive action blocked fail-closed (HUD Confirm Gate unavailable)."], "Destructive action requires local physical user confirmation")
-    }
-    let dl = CFAbsoluteTimeGetCurrent() + timeoutSec
-    while CFAbsoluteTimeGetCurrent() < dl {
-        if isAbortActive() { unlink(decPath); return deny(["aborted": true], "Aborted by user double-Esc kill switch during confirmation gate") }
-        if let d = FileManager.default.contents(atPath: decPath), let dec = parseJSONObject(d)?.low("decision") {
-            unlink(decPath); return dec == "allow" ? nil : deny(["deniedByUser": dec == "deny", "timedOut": dec == "timeout"], "Destructive action rejected by local physical Confirm Gate (\(dec))")
-        }
-        Thread.sleep(forTimeInterval: 0.04)
-    }
-    unlink(decPath); return deny(["timedOut": true], "Destructive action timed out waiting for local physical confirmation")
-}
-private func isDestructiveText(_ t: String) -> Bool { let low = t.lowercased(); return _destructiveKeywords.contains { low.contains($0) } }
-private func checkDestructiveKey(pid: Int32, chord: (flags: CGEventFlags, keyCode: CGKeyCode), ctx: ClientContext) -> ToolRes? {
-    if chord.keyCode == 51, chord.flags.contains(.maskCommand), chord.flags.contains(.maskShift) || chord.flags.contains(.maskAlternate), NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder" {
-        return runConfirmGate(label: "清倒废纸篓 / 立即删除", detail: "BG key", action: "key", frame: nil, allowLlmConfirm: false, ctx: ctx)
-    }
-    guard chord.keyCode == 36 || chord.keyCode == 49, AXIsProcessTrusted() else { return nil }
-    let app = AXUIElementCreateApplication(pid); AXUIElementSetMessagingTimeout(app, 0.5); var targets: [AXUIElement] = []
-    if let f = axAttr(app, kAXFocusedUIElementAttribute), ["AXButton", "AXMenuItem"].contains(axStr(f as! AXUIElement, kAXRoleAttribute) ?? "") { targets.append(f as! AXUIElement) }
-    if chord.keyCode == 36, let w = axAttr(app, kAXFocusedWindowAttribute) ?? axAttr(app, kAXMainWindowAttribute), let d = axAttr(w as! AXUIElement, kAXDefaultButtonAttribute) { targets.append(d as! AXUIElement) }
-    for el in targets {
-        let at = fetchBatchAx(el, includeChildren: true), (hay, label) = destructiveTextHaystack(el, at: at)
-        if isDestructiveText(hay) { return runConfirmGate(label: label, detail: "BG key", action: "key", frame: at.frame, allowLlmConfirm: false, ctx: ctx) }
-    }
-    return nil
-}
-private func checkDestructiveAtPoint(_ pt: CGPoint, pid: Int32, action: String, ctx: ClientContext) -> ToolRes? {
-    guard AXIsProcessTrusted() else { return nil }
-    var hit: AXUIElement?; guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(pt.x), Float(pt.y), &hit) == .success, var cur = hit else { return nil }
-    for _ in 0..<3 {
-        let at = fetchBatchAx(cur, includeChildren: true), (hay, label) = destructiveTextHaystack(cur, at: at)
-        if isDestructiveText(hay) { return runConfirmGate(label: label, detail: "BG \(action)", action: action, frame: at.frame, allowLlmConfirm: false, ctx: ctx) }
-        guard let parent = axAttr(cur, kAXParentAttribute) else { break }; cur = (parent as! AXUIElement)
-    }
-    return nil
-}
-private func previewBlocked(mode: String, action: String, title: String, extra: [String: Any], rect: (Double, Double, Double, Double)?, ctx: ClientContext) -> ToolRes {
-    let isG = (mode == "guide")
-    if let r = rect { emitHudEvent(["event": "annotate", "x": r.0, "y": r.1, "w": r.2, "h": r.3, "title": title, "style": isG ? "pulse" : "box", "duration": 4.0, "clear": false], ctx: ctx, ensureRunning: true, waitSocketMs: 120) }
-    var info: [String: Any] = ["ok": true, "mode": mode, "action": action, "executed": false, isG ? "guided" : "dryRun": true]
-    for (k, v) in extra { info[k] = v }; return (true, info, nil)
-}
-
-// MARK: - Background Input, CGEvent Tagging & Polite Yield
-private func humanIdleSeconds() -> Double { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~0)!) }
-private func politeYieldIfUserActive(_ ctx: ClientContext) {
-    if ctx.envPoliteYield == false { return }
-    let thresh = ctx.envPoliteYieldSec ?? 0.8
-    let maxW = ctx.envPoliteYieldMaxSec ?? 2.0, now = CFAbsoluteTimeGetCurrent()
-    if now - gCoordinator.lastAgentInputAt <= thresh { return }
-    let dl = now + maxW; var noted = false
-    while CFAbsoluteTimeGetCurrent() < dl && humanIdleSeconds() < thresh {
-        if CFAbsoluteTimeGetCurrent() - gCoordinator.lastAgentInputAt <= thresh { return }
-        if !noted { noted = true; emitHudEvent(["event": "action", "action": "yield", "title": "⏸️ 礼让用户操作", "status": "active"], ctx: ctx) }
-        Thread.sleep(forTimeInterval: 0.15)
-    }
-}
-private let _keyCodeMap: [String: CGKeyCode] = ["a":0,"s":1,"d":2,"f":3,"h":4,"g":5,"z":6,"x":7,"c":8,"v":9,"b":11,"q":12,"w":13,"e":14,"r":15,"y":16,"t":17,"1":18,"2":19,"3":20,"4":21,"6":22,"5":23,"=":24,"9":25,"7":26,"-":27,"8":28,"0":29,"]":30,"o":31,"u":32,"[":33,"i":34,"p":35,"return":36,"enter":36,"l":37,"j":38,"'":39,"k":40,";":41,"\\":42,",":43,"/":44,"n":45,"m":46,".":47,"tab":48,"space":49,"`":50,"delete":51,"backspace":51,"escape":53,"esc":53,"f1":122,"f2":120,"f3":99,"f4":118,"f5":96,"f6":97,"f7":98,"f8":100,"f9":101,"f10":109,"f11":103,"f12":111,"left":123,"arrow_left":123,"right":124,"arrow_right":124,"down":125,"arrow_down":125,"up":126,"arrow_up":126]
-private func parseKeyChord(_ raw: String) -> (flags: CGEventFlags, keyCode: CGKeyCode)? {
-    var flags: CGEventFlags = [], primary: CGKeyCode?
-    for p in raw.split(whereSeparator: { $0 == "," || $0 == "+" }).map({ $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() }) where !p.isEmpty {
-        switch p {
-        case "cmd","command": flags.insert(.maskCommand); case "shift": flags.insert(.maskShift); case "alt","option","opt": flags.insert(.maskAlternate)
-        case "ctrl","control": flags.insert(.maskControl); case "fn": flags.insert(.maskSecondaryFn); default: if let kc = _keyCodeMap[p] { primary = kc }
-        }
-    }
-    return primary.map { (flags, $0) }
-}
-private func attachWindowFields(_ ev: CGEvent, _ wid: Int) { guard wid > 0 else { return }; if let f1 = CGEventField(rawValue: 51) { ev.setIntegerValueField(f1, value: Int64(wid)) }; if let f2 = CGEventField(rawValue: 52) { ev.setIntegerValueField(f2, value: Int64(wid)) } }
-private func tagAgentEvent(_ ev: CGEvent) { ev.setIntegerValueField(.eventSourceUserData, value: gAgentEventMagic) }
-private func postEv(_ ev: CGEvent, _ pid: pid_t, _ fg: Bool) { tagAgentEvent(ev); if fg { ev.post(tap: .cghidEventTap); gCoordinator.recordAgentInput() } else { ev.postToPid(pid) } }
-private func resolvePt(_ a: [String: Any], _ w: WindowRecord?) -> CGPoint? { guard let x = a.dbl("x"), let y = a.dbl("y"), abs(x) < 1e6, abs(y) < 1e6 else { return nil }; return (a.low("coord_space", "screen") == "window" && w != nil) ? CGPoint(x: w!.bounds.origin.x + x, y: w!.bounds.origin.y + y) : CGPoint(x: x, y: y) }
-private let _remoteDesktopHints = ["vnc", "xquartz", "x11", "citrix", "remote desktop", "windows app", "nomachine", "parsec", "moonlight", "rustdesk", "anydesk", "teamviewer", "vmware", "parallels", "utm", "qemu"]
-private func isRemoteDesktopApp(pid: pid_t, appName: String) -> Bool {
-    let app = NSRunningApplication(processIdentifier: pid)
-    let hay = "\(appName.lowercased()) \((app?.localizedName ?? "").lowercased()) \((app?.bundleIdentifier ?? "").lowercased())"
-    return _remoteDesktopHints.contains(where: { hay.contains($0) }) || loadCustomRemoteApps().contains(where: { hay.contains($0) })
-}
-private let _asciiScancodeMap: [UInt8: (CGKeyCode, Bool)] = {
-    var m: [UInt8: (CGKeyCode, Bool)] = [:]
-    let pairs: [(Character, CGKeyCode, Bool)] = [
-        ("a",0,false),("A",0,true),("s",1,false),("S",1,true),("d",2,false),("D",2,true),("f",3,false),("F",3,true),
-        ("h",4,false),("H",4,true),("g",5,false),("G",5,true),("z",6,false),("Z",6,true),("x",7,false),("X",7,true),
-        ("c",8,false),("C",8,true),("v",9,false),("V",9,true),("b",11,false),("B",11,true),("q",12,false),("Q",12,true),
-        ("w",13,false),("W",13,true),("e",14,false),("E",14,true),("r",15,false),("R",15,true),("y",16,false),("Y",16,true),
-        ("t",17,false),("T",17,true),("1",18,false),("!",18,true),("2",19,false),("@",19,true),("3",20,false),("#",20,true),
-        ("4",21,false),("$",21,true),("6",22,false),("^",22,true),("5",23,false),("%",23,true),("=",24,false),("+",24,true),
-        ("9",25,false),("(",25,true),("7",26,false),("&",26,true),("-",27,false),("_",27,true),("8",28,false),("*",28,true),
-        ("0",29,false),(")",29,true),("]",30,false),("}",30,true),("o",31,false),("O",31,true),("u",32,false),("U",32,true),
-        ("[",33,false),("{",33,true),("i",34,false),("I",34,true),("p",35,false),("P",35,true),("\n",36,false),
-        ("l",37,false),("L",37,true),("j",38,false),("J",38,true),("'",39,false),("\"",39,true),("k",40,false),("K",40,true),
-        (";",41,false),(":",41,true),("\\",42,false),("|",42,true),(",",43,false),("<",43,true),("/",44,false),("?",44,true),
-        ("n",45,false),("N",45,true),("m",46,false),("M",46,true),(".",47,false),(">",47,true),("\t",48,false),(" ",49,false),
-        ("`",50,false),("~",50,true)
+func formatAxLines(_ nodes: [Dict]) -> [String] {
+  nodes.map { n in
+    let ref = n.s("ref") ?? "", rr = n.s("role") ?? "", role = _shortRoleMap[rr] ?? (rr.hasPrefix("AX") ? String(rr.dropFirst(2)) : rr)
+    let title = n.s("title") ?? n.s("description"), val = n.s("value")
+    let parts: [String?] = [
+      ref.isEmpty ? nil : ref, role.isEmpty ? nil : role,
+      title.flatMap { $0.isEmpty ? nil : "\"\($0.replacingOccurrences(of: "\"", with: "'"))\"" },
+      val.flatMap { !$0.isEmpty && $0 != title ? "=\($0.count > 48 ? String($0.prefix(47)) + "…" : $0)" : nil },
+      (n["cx"] as? Int).flatMap { cx in (n["cy"] as? Int).map { "@\(cx),\($0)" } },
+      (n["focused"] as? Bool) == true ? "[focused]" : nil, (n["enabled"] as? Bool) == false ? "[disabled]" : nil,
     ]
-    for (ch, kc, sh) in pairs { if let b = ch.asciiValue { m[b] = (kc, sh) } }
-    return m
-}()
-private func encodeAsciiScancodes(_ text: String) -> [(keyCode: CGKeyCode, shift: Bool)]? {
-    let norm = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
-    var out: [(CGKeyCode, Bool)] = []; out.reserveCapacity(norm.utf8.count)
-    for b in norm.utf8 {
-        guard let mapped = _asciiScancodeMap[b] else { return nil }
-        out.append(mapped)
+    return parts.compactMap { $0 }.joined(separator: " ")
+  }
+}
+func axAttr(_ el: AXUIElement, _ a: String) -> AnyObject? { var v: AnyObject?; return AXUIElementCopyAttributeValue(el, a as CFString, &v) == .success ? v : nil }
+func axStr(_ el: AXUIElement, _ a: String) -> String? { let v = axAttr(el, a); return (v as? String) ?? (v as? NSNumber)?.stringValue }
+func axFrame(_ pObj: AnyObject?, _ sObj: AnyObject?) -> [String: Int]? {
+  guard let po = pObj, let so = sObj, CFGetTypeID(po) == AXValueGetTypeID(), CFGetTypeID(so) == AXValueGetTypeID() else { return nil }
+  var p = CGPoint.zero, s = CGSize.zero
+  guard AXValueGetType(po as! AXValue) == .cgPoint, AXValueGetType(so as! AXValue) == .cgSize, AXValueGetValue(po as! AXValue, .cgPoint, &p), AXValueGetValue(so as! AXValue, .cgSize, &s) else { return nil }
+  return ["x": ir(p.x), "y": ir(p.y), "w": ir(s.width), "h": ir(s.height)]
+}
+func axActions(_ el: AXUIElement) -> [String] { var n: CFArray?; return (AXUIElementCopyActionNames(el, &n) == .success ? n as? [String] : nil) ?? [] }
+struct AxNode { var role = "", subrole = "", title: String?, desc: String?, enabled: Bool?, focused: Bool?, frame: [String: Int]?, value: String?, children: [AXUIElement]?, visibleChildren: [AXUIElement]? }
+func fetchAx(_ el: AXUIElement, kids: Bool = false) -> AxNode {
+  let s: (AnyObject?) -> String? = { ($0 as? String) ?? ($0 as? NSNumber)?.stringValue }
+  var cf: CFArray?, n = AxNode()
+  if AXUIElementCopyMultipleAttributeValues(el, kids ? _walkAttrsKids : _walkAttrs, AXCopyMultipleAttributeOptions(rawValue: 0), &cf) == .success, let a = cf as? [AnyObject], a.count >= 9 {
+    n = AxNode(role: (a[0] as? String) ?? "", subrole: (a[1] as? String) ?? "", title: s(a[2]), desc: s(a[3]), enabled: (a[4] as? NSNumber)?.boolValue, focused: (a[5] as? NSNumber)?.boolValue, frame: axFrame(a[6], a[7]), value: s(a[8]), children: kids && a.count > 9 ? (a[9] as? [AXUIElement]) : nil, visibleChildren: kids && a.count > 10 ? (a[10] as? [AXUIElement]) : nil)
+  } else {
+    let at = AxNode(role: axStr(el, kAXRoleAttribute) ?? "", subrole: axStr(el, kAXSubroleAttribute) ?? "", title: axStr(el, kAXTitleAttribute), desc: axStr(el, kAXDescriptionAttribute), enabled: (axAttr(el, kAXEnabledAttribute) as? NSNumber)?.boolValue, focused: (axAttr(el, kAXFocusedAttribute) as? NSNumber)?.boolValue, frame: axFrame(axAttr(el, kAXPositionAttribute), axAttr(el, kAXSizeAttribute)), value: nil, children: kids ? (axAttr(el, kAXChildrenAttribute) as? [AXUIElement]) : nil, visibleChildren: nil)
+    n = at
+    if at.role != "AXSecureTextField" && at.subrole != "AXSecureTextField" { n.value = axStr(el, kAXValueAttribute) }
+  }
+  if n.role == "AXSecureTextField" || n.subrole == "AXSecureTextField" { n.value = nil }
+  return n
+}
+func collectAxTree(pid: Int32, windowTitle: String?, query: String?, maxDepth: Int, maxNodes: Int, interactiveOnly: Bool, includeActions: Bool = true) -> (nodes: [Dict], map: [String: AXUIElement], manualAx: Bool) {
+  let appEl = AXUIElementCreateApplication(pid)
+  AXUIElementSetMessagingTimeout(appEl, 0.5)
+  var manualAx = matchAppHints(pid: pid, appName: nil, hints: _electronHints, includeCustom: false) ? enableManualAx(appEl, pid: pid) : false
+  func runWalk() -> ([Dict], [String: AXUIElement]) {
+    var roots: [AXUIElement] = [appEl]
+    if let wins = axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty {
+      if let wt = windowTitle?.trimmed.lowercased(), !wt.isEmpty { let m = wins.filter { (axStr($0, kAXTitleAttribute) ?? "").lowercased().contains(wt) }; roots = m.isEmpty ? [wins[0]] : m }
+      else { roots = Array(wins.prefix(3)) }
     }
-    return out
-}
-private func runOnMainSync<T>(_ body: () -> T) -> T? {
-    if Thread.isMainThread { return body() }
-    guard gMainQueueRunning else { return nil }
-    return DispatchQueue.main.sync(execute: body)
-}
-private func switchToAsciiInputSourceTemporarily() -> TISInputSource? {
-    guard let prev = runOnMainSync({ () -> TISInputSource? in
-        guard let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
-        if let asciiProp = TISGetInputSourceProperty(cur, kTISPropertyInputSourceIsASCIICapable),
-           CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(asciiProp).takeUnretainedValue()) {
-            return nil
+    let qn = query?.trimmed.lowercased() ?? "", hardMax = min(maxNodes, 500)
+    var nodes: [Dict] = [], map: [String: AXUIElement] = [:], nextId = 1
+    func walk(_ el: AXUIElement, depth: Int, prefetched: AxNode? = nil) {
+      if nodes.count >= hardMax || depth > maxDepth { return }
+      let wantKids = depth < maxDepth, at = prefetched ?? fetchAx(el, kids: wantKids), role = at.role, desc = clipStr(at.desc)
+      var title = clipStr(at.title), kidNodes: [AxNode] = []
+      let isSec = (role == "AXSecureTextField") || (at.subrole == "AXSecureTextField")
+      let valStr: String? = isSec ? "[REDACTED]" : ((_valueRoles.contains(role) || (!qn.isEmpty && !_containerRoles.contains(role))) ? clipStr(at.value, limit: 100) : nil)
+      if title == nil && desc == nil && _foldRoles.contains(role), let kids = at.children {
+        for c in kids.prefix(4) {
+          let k = fetchAx(c, kids: depth + 1 < maxDepth); kidNodes.append(k)
+          if k.role == "AXStaticText", let t = clipStr(k.value ?? k.title) { title = t; break }
         }
-        guard let ascii = TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue() else { return nil }
-        if TISSelectInputSource(ascii) == noErr { return cur }
-        return nil
-    }) else { return nil }
-    return prev
-}
-private func restoreInputSource(_ src: TISInputSource?) {
-    guard let s = src else { return }
-    _ = runOnMainSync { _ = TISSelectInputSource(s) }
-}
-private func utf16Chunks(_ text: String) -> [[UInt16]] {
-    let u16 = Array(text.utf16); var i = 0, out: [[UInt16]] = []
-    while i < u16.count {
-        var end = min(i + 16, u16.count)
-        if end < u16.count && end > i + 1 && (0xD800...0xDBFF).contains(u16[end - 1]) { end -= 1 }
-        out.append(Array(u16[i..<end])); i = end
+      }
+      let hasTxt = (title != nil || desc != nil || valStr != nil)
+      let matchQ = qn.isEmpty || (title?.lowercased().contains(qn) ?? false) || (desc?.lowercased().contains(qn) ?? false) || (valStr?.lowercased().contains(qn) ?? false) || role.lowercased().contains(qn)
+      let acts = (includeActions && !(role == "AXStaticText" && hasTxt) && !(interactiveOnly && qn.isEmpty && _containerRoles.contains(role)) && (qn.isEmpty || matchQ)) ? axActions(el) : []
+      let keep = !qn.isEmpty ? (matchQ && (hasTxt || !acts.isEmpty || !interactiveOnly)) : (interactiveOnly ? (!(_emptyRoles.contains(role) && !hasTxt) && ((_interactiveRoles.contains(role) && (hasTxt || !acts.isEmpty)) || (!acts.isEmpty && role != "AXWindow"))) : true)
+      if keep {
+        let ref = "e\(nextId)"; (nextId, map[ref]) = (nextId + 1, el)
+        let cx = at.frame.flatMap { f in f["x"].flatMap { x in f["w"].flatMap { $0 > 0 ? x + $0 / 2 : nil } } }
+        let cy = at.frame.flatMap { f in f["y"].flatMap { y in f["h"].flatMap { $0 > 0 ? y + $0 / 2 : nil } } }
+        nodes.append(dict(["ref": ref, "role": role, "title": title, "description": desc, "value": valStr, "enabled": at.enabled, "focused": at.focused, "frame": at.frame, "cx": (cx != nil && cy != nil) ? cx : nil, "cy": (cx != nil && cy != nil) ? cy : nil, "actions": acts.isEmpty ? nil : acts]))
+      }
+      if wantKids && nodes.count < hardMax {
+        for (i, ch) in ((_visChildRoles.contains(role) ? at.visibleChildren : nil) ?? at.children ?? []).enumerated() {
+          if nodes.count >= hardMax { break }
+          walk(ch, depth: depth + 1, prefetched: i < kidNodes.count ? kidNodes[i] : nil)
+        }
+      }
     }
-    return out
+    for r in roots where nodes.count < hardMax { walk(r, depth: 0) }
+    return (nodes, map)
+  }
+  var (nodes, map) = runWalk()
+  if nodes.count < min(3, maxNodes) && !manualAx && !withStateLock({ gManualAxPids.contains(pid) }) && enableManualAx(appEl, pid: pid) {
+    manualAx = true; pause(0.06); (nodes, map) = runWalk()
+  }
+  return (nodes, map, manualAx)
 }
-private func performBgInput(_ args: [String: Any], ctx: ClientContext) -> ToolRes {
-    if isAbortActive() { return abortResult() }
-    let action = args.low("action"); guard !action.isEmpty else { return (false, [:], "Missing required parameter: action") }
-    let exPid = args.i32("pid"), exWid = args.int("window_id"), appN = args["app"] as? String, fg = args.bool("fallback_foreground"), execMode = readExecMode(ctx)
-    if execMode == "background" && fg { return (false, ["ok": false, "blockedByMode": "background", "action": action], "Foreground fallback is blocked in 'background' mode") }
-    let winRec = resolveWindowRecord(appName: appN, windowId: exWid, pid: exPid), pidInfo = resolveRunningPid(appName: appN, explicitPid: exPid ?? winRec?.pid)
-    guard let tPid = pidInfo?.pid ?? winRec?.pid else { return (false, [:], "Target application/pid not found") }
-    let tApp = pidInfo?.app ?? winRec?.app ?? "pid:\(tPid)", wid = exWid ?? winRec?.windowId ?? 0
-    if execMode == "guide" || execMode == "dry_run" {
-        let rect: (Double, Double, Double, Double)? = resolvePt(args, winRec).map { ($0.x - 22, $0.y - 22, 44, 44) } ?? winRec.map { (Double($0.bounds.origin.x), Double($0.bounds.origin.y), Double($0.bounds.width), Double($0.bounds.height)) }
-        var extra: [String: Any] = ["app": tApp, "pid": Int(tPid)]; if let r = rect { extra["previewBounds"] = ["x": Int(round(r.0)), "y": Int(round(r.1)), "w": Int(round(r.2)), "h": Int(round(r.3))] }
-        return previewBlocked(mode: execMode, action: action, title: execMode == "guide" ? "👆 请手动 \(action) · \(tApp)" : "🧪 预演 \(action) · \(tApp)", extra: extra, rect: rect, ctx: ctx)
-    }
-    // L3 lease conflict check -> L2 foreground lease (if fg) -> L1 PID FIFO lock
-    if let blocked = gCoordinator.waitForNoConflictingLease(clientId: ctx.clientId, needsForeground: fg, pids: [tPid], windowId: wid > 0 ? wid : nil, waitMs: ctx.lockTimeoutMs) { return blocked }
-    var fgToken: String? = nil
-    if fg {
-        let fgRes = gCoordinator.acquireForeground(clientId: ctx.clientId, ctx: ctx, restoreApp: true, restoreCursor: true, waitMs: ctx.lockTimeoutMs)
-        if let err = fgRes.error { return err }
-        fgToken = fgRes.token
-    }
-    defer { if let tok = fgToken { gCoordinator.releaseForeground(clientId: ctx.clientId, token: tok) } }
-    let pidRes = gCoordinator.acquirePidLocks(clientId: ctx.clientId, pids: [tPid], waitMs: ctx.lockTimeoutMs)
-    if let err = pidRes.error { return err }
-    defer { gCoordinator.releasePidLocks(clientId: ctx.clientId, pids: pidRes.acquired) }
-    gCoordinator.beginMutatingOp(clientId: ctx.clientId); defer { gCoordinator.endMutatingOp(clientId: ctx.clientId) }
+func findAxMatch(pid: Int32, windowTitle: String?, query: String, role: String?, maxNodes: Int = 20) -> (node: Dict, ref: String, el: AXUIElement, map: [String: AXUIElement])? {
+  let hasRole = !(role ?? "").isEmpty, (nodes, map, _) = collectAxTree(pid: pid, windowTitle: windowTitle, query: query, maxDepth: 6, maxNodes: hasRole ? maxNodes : 1, interactiveOnly: false, includeActions: false)
+  guard let m = hasRole ? nodes.first(where: { $0.s("role") == role }) : nodes.first, let ref = m.s("ref"), let el = map[ref] else { return nil }
+  return (m, ref, el, map)
+}
 
-    if (action == "click" || action == "double_click"), let pt = resolvePt(args, winRec), let blocked = checkDestructiveAtPoint(pt, pid: tPid, action: action, ctx: ctx) { return blocked }
-    let chord = action == "key" ? parseKeyChord(args["keys"] as? String ?? "") : (action == "type" && (args["text"] as? String ?? "").contains(where: \.isNewline) ? (flags: [], keyCode: 36) : nil)
-    if let c = chord, let blocked = checkDestructiveKey(pid: tPid, chord: c, ctx: ctx) { return blocked }
-    if fg, let o = NSRunningApplication(processIdentifier: tPid), NSWorkspace.shared.frontmostApplication?.processIdentifier != tPid {
-        o.activate(options: []); Thread.sleep(forTimeInterval: 0.08)
+func abortResult() -> ToolRes { errRes("Aborted by user double-Esc kill switch (call status(clear_abort: true) to resume)", ["aborted": true]) }
+func isDestructiveText(_ t: String) -> Bool { let low = t.lowercased(); return _destructiveKeywords.contains { low.contains($0) } }
+func destructiveTextHaystack(_ el: AXUIElement, at: AxNode) -> (haystack: String, label: String) {
+  let val = (at.role == "AXSecureTextField" || at.subrole == "AXSecureTextField") ? nil : (at.value ?? axStr(el, kAXValueAttribute))
+  var parts = [at.title, at.desc, axStr(el, kAXHelpAttribute), val].compactMap { $0?.trimmed }.filter { !$0.isEmpty }
+  for c in (at.children ?? (axAttr(el, kAXChildrenAttribute) as? [AXUIElement]) ?? []).prefix(6) where axStr(c, kAXRoleAttribute) == "AXStaticText" {
+    if let t = (axStr(c, kAXValueAttribute) ?? axStr(c, kAXTitleAttribute))?.trimmed, !t.isEmpty { parts.append(t) }
+  }
+  return (parts.joined(separator: " ").lowercased(), clipStr(parts.first) ?? at.role)
+}
+func runConfirmGate(label: String, detail: String, action: String, frame: [String: Int]?, allowLlmConfirm: Bool, ctx: ClientContext) -> ToolRes? {
+  if allowLlmConfirm { return nil }
+  let cid = String(UUID().uuidString.prefix(8)).lowercased(), timeoutSec = min(60, max(0.2, ctx.ed("MAC_CONTROL_CONFIRM_TIMEOUT_SEC") ?? 20)), decPath = "\(gCacheDir)/confirm-\(cid).json"
+  let gateEv = dict(["event": "confirm_gate", "confirmId": cid, "title": label, "detail": detail, "duration": timeoutSec, "x": frame?["x"].map(Double.init), "y": frame?["y"].map(Double.init), "w": frame?["w"].map(Double.init), "h": frame?["h"].map(Double.init)])
+  unlink(decPath)
+  let deny: ([String: Any?], String) -> ToolRes = { errRes($1, merge(["needsPhysicalConfirmation": true, "action": action, "elementTitle": label], $0)) }
+  guard (ctx.env["MAC_CONTROL_CONFIRM_GATE"] != "0") && emitHudEvent(gateEv, ctx: ctx, ensureRunning: true, waitSocketMs: 150) else {
+    return deny(["needsConfirmation": true, "hint": "Blocked fail-closed (HUD Confirm Gate unavailable)."], "Destructive action requires physical confirmation")
+  }
+  defer { unlink(decPath) }
+  let res = pollUntil(timeoutMs: ir(timeoutSec * 1000), pollMs: 40, checkAbort: false) {
+    if isAbortActive() { return deny(["aborted": true], "Aborted during confirmation gate") }
+    if let d = fm.contents(atPath: decPath), let dec = parseJSONObject(d)?.low("decision") {
+      return dec == "allow" ? okRes([:]) : deny(["deniedByUser": dec == "deny", "timedOut": dec == "timeout"], "Rejected by Confirm Gate (\(dec))")
     }
+    return nil
+  }
+  if let r = res { return r.ok ? nil : r }
+  return deny(["timedOut": true], "Timed out waiting for physical confirmation")
+}
+func gateAxEl(_ el: AXUIElement, _ at: AxNode?, detail: String, action: String, allowLlm: Bool = false, ctx: ClientContext) -> ToolRes? {
+  let node = at ?? fetchAx(el, kids: true), (hay, lbl) = destructiveTextHaystack(el, at: node)
+  return isDestructiveText(hay) ? runConfirmGate(label: lbl, detail: detail, action: action, frame: node.frame, allowLlmConfirm: allowLlm, ctx: ctx) : nil
+}
+func checkDestructiveKey(pid: Int32, chord: (flags: CGEventFlags, keyCode: CGKeyCode), ctx: ClientContext) -> ToolRes? {
+  if chord.keyCode == 51, chord.flags.contains(.maskCommand), chord.flags.contains(.maskShift) || chord.flags.contains(.maskAlternate), NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == "com.apple.finder" {
+    return runConfirmGate(label: "清倒废纸篓 / 立即删除", detail: "BG key", action: "key", frame: nil, allowLlmConfirm: false, ctx: ctx)
+  }
+  guard chord.keyCode == 36 || chord.keyCode == 49, AXIsProcessTrusted() else { return nil }
+  let app = AXUIElementCreateApplication(pid); AXUIElementSetMessagingTimeout(app, 0.5)
+  var targets: [AXUIElement] = []
+  if let f = axAttr(app, kAXFocusedUIElementAttribute), ["AXButton", "AXMenuItem"].contains(axStr(f as! AXUIElement, kAXRoleAttribute) ?? "") { targets.append(f as! AXUIElement) }
+  if chord.keyCode == 36, let w = axAttr(app, kAXFocusedWindowAttribute) ?? axAttr(app, kAXMainWindowAttribute), let d = axAttr(w as! AXUIElement, kAXDefaultButtonAttribute) { targets.append(d as! AXUIElement) }
+  for el in targets { if let b = gateAxEl(el, nil, detail: "BG key", action: "key", ctx: ctx) { return b } }
+  return nil
+}
+func checkDestructiveAtPoint(_ pt: CGPoint, pid: Int32, action: String, ctx: ClientContext) -> ToolRes? {
+  guard AXIsProcessTrusted() else { return nil }
+  var hit: AXUIElement?
+  guard AXUIElementCopyElementAtPosition(AXUIElementCreateApplication(pid), Float(pt.x), Float(pt.y), &hit) == .success, var cur = hit else { return nil }
+  for _ in 0..<3 {
+    if let b = gateAxEl(cur, nil, detail: "BG \(action)", action: action, ctx: ctx) { return b }
+    guard let parent = axAttr(cur, kAXParentAttribute) else { break }
+    cur = (parent as! AXUIElement)
+  }
+  return nil
+}
+func previewBlocked(mode: String, action: String, title: String, extra: Dict, rect: (Double, Double, Double, Double)?, ctx: ClientContext) -> ToolRes {
+  let isG = (mode == "guide")
+  if let r = rect { emitHudEvent(["event": "annotate", "x": r.0, "y": r.1, "w": r.2, "h": r.3, "title": title, "style": isG ? "pulse" : "box", "duration": 4.0, "clear": false], ctx: ctx, ensureRunning: true, waitSocketMs: 120) }
+  return (true, merge(extra, ["ok": true, "mode": mode, "action": action, "executed": false, isG ? "guided" : "dryRun": true]), nil)
+}
+
+func humanIdleSeconds() -> Double { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: CGEventType(rawValue: ~0)!) }
+func politeYieldIfUserActive(_ ctx: ClientContext) {
+  if ctx.eb("MAC_CONTROL_POLITE_YIELD") == false { return }
+  let thresh = ctx.ed("MAC_CONTROL_POLITE_YIELD_SEC") ?? 0.8, maxW = ctx.ed("MAC_CONTROL_POLITE_YIELD_MAX_SEC") ?? 2.0, now = nowT()
+  if now - gCoordinator.lastAgentInputAt <= thresh { return }
+  let dl = now + maxW; var noted = false
+  while nowT() < dl && humanIdleSeconds() < thresh {
+    if nowT() - gCoordinator.lastAgentInputAt <= thresh { return }
+    if !noted { noted = true; hudAct("yield", "⏸️ 礼让用户操作", quiet: false, ensure: false, ctx: ctx) }
+    pause(0.15)
+  }
+}
+let _asciiScancodeMap: [UInt8: (CGKeyCode, Bool)] = {
+  let base = Array("asdfhgzxcv\0bqwert123465=97-80]ou[ip\nlj'k;\\,/nm.\t `"), shift = Array("ASDFHGZXCV\0BQWERT!@#$^%+(&_*)}OU{IP\0LJ\"K:|<?NM>\0\0~")
+  var m: [UInt8: (CGKeyCode, Bool)] = [:]
+  for i in 0..<base.count {
+    if base[i] != "\0", let b = base[i].asciiValue { m[b] = (CGKeyCode(i), false) }
+    if shift[i] != "\0", let b = shift[i].asciiValue { m[b] = (CGKeyCode(i), true) }
+  }
+  return m
+}()
+let _keyCodeMap: [String: CGKeyCode] = {
+  var m: [String: CGKeyCode] = ["return": 36, "enter": 36, "tab": 48, "space": 49, "delete": 51, "backspace": 51, "escape": 53, "esc": 53, "f1": 122, "f2": 120, "f3": 99, "f4": 118, "f5": 96, "f6": 97, "f7": 98, "f8": 100, "f9": 101, "f10": 109, "f11": 103, "f12": 111, "left": 123, "arrow_left": 123, "right": 124, "arrow_right": 124, "down": 125, "arrow_down": 125, "up": 126, "arrow_up": 126]
+  for (b, v) in _asciiScancodeMap where !v.1 && b >= 33 { m[String(UnicodeScalar(b))] = v.0 }
+  return m
+}()
+func parseKeyChord(_ raw: String) -> (flags: CGEventFlags, keyCode: CGKeyCode)? {
+  var flags: CGEventFlags = [], primary: CGKeyCode?
+  let modMap: [String: CGEventFlags] = ["cmd": .maskCommand, "command": .maskCommand, "shift": .maskShift, "alt": .maskAlternate, "option": .maskAlternate, "opt": .maskAlternate, "ctrl": .maskControl, "control": .maskControl, "fn": .maskSecondaryFn]
+  for p in raw.split(whereSeparator: { $0 == "," || $0 == "+" }).map({ String($0).trimmed.lowercased() }) where !p.isEmpty {
+    if let f = modMap[p] { flags.insert(f) } else if let kc = _keyCodeMap[p] { primary = kc }
+  }
+  return primary.map { (flags, $0) }
+}
+func encodeAsciiScancodes(_ text: String) -> [(keyCode: CGKeyCode, shift: Bool)]? {
+  let norm = text.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+  var out: [(CGKeyCode, Bool)] = []; out.reserveCapacity(norm.utf8.count)
+  for b in norm.utf8 { guard let m = _asciiScancodeMap[b] else { return nil }; out.append(m) }
+  return out
+}
+func utf16Chunks(_ text: String) -> [[UInt16]] {
+  let u16 = Array(text.utf16); var i = 0, out: [[UInt16]] = []
+  while i < u16.count {
+    var end = min(i + 16, u16.count)
+    if end < u16.count && end > i + 1 && (0xD800...0xDBFF).contains(u16[end - 1]) { end -= 1 }
+    out.append(Array(u16[i..<end])); i = end
+  }
+  return out
+}
+func runOnMainSync<T>(_ body: () -> T) -> T? { Thread.isMainThread ? body() : (gMainQueueRunning ? DispatchQueue.main.sync(execute: body) : nil) }
+func switchToAsciiIme() -> TISInputSource? {
+  runOnMainSync {
+    guard let cur = TISCopyCurrentKeyboardInputSource()?.takeRetainedValue() else { return nil }
+    if let p = TISGetInputSourceProperty(cur, kTISPropertyInputSourceIsASCIICapable), CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(p).takeUnretainedValue()) { return nil }
+    guard let ascii = TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue(), TISSelectInputSource(ascii) == noErr else { return nil }
+    return cur
+  } ?? nil
+}
+func attachWindowFields(_ ev: CGEvent, _ wid: Int) { if wid > 0 { for raw: UInt32 in [51, 52] { if let f = CGEventField(rawValue: raw) { ev.setIntegerValueField(f, value: Int64(wid)) } } } }
+func postEv(_ ev: CGEvent, _ pid: pid_t, _ fg: Bool) {
+  ev.setIntegerValueField(.eventSourceUserData, value: gAgentEventMagic)
+  if fg { ev.post(tap: .cghidEventTap); gCoordinator.recordAgentInput() } else { ev.postToPid(pid) }
+}
+func postKeyPair(_ kc: CGKeyCode, downFlags: CGEventFlags, upFlags: CGEventFlags, pid: pid_t, fg: Bool, holdSec: Double = 0) -> Bool {
+  guard let dn = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: true), let up = CGEvent(keyboardEventSource: nil, virtualKey: kc, keyDown: false) else { return false }
+  (dn.flags, up.flags) = (downFlags, upFlags); postEv(dn, pid, fg)
+  if holdSec > 0 { pause(holdSec) }
+  postEv(up, pid, fg); return true
+}
+func resolvePt(_ a: Dict, _ w: WindowRecord?) -> CGPoint? {
+  guard let x = a.dbl("x"), let y = a.dbl("y"), abs(x) < 1e6, abs(y) < 1e6 else { return nil }
+  return (a.low("coord_space", "screen") == "window" && w != nil) ? CGPoint(x: w!.bounds.origin.x + x, y: w!.bounds.origin.y + y) : CGPoint(x: x, y: y)
+}
+func performBgInput(_ args: Dict, ctx: ClientContext, scope: CoordScope = CoordScope()) -> ToolRes {
+  if isAbortActive() { return abortResult() }
+  let action = args.low("action"); guard !action.isEmpty else { return errRes("Missing action") }
+  let exPid = args.i32("pid"), exWid = args.int("window_id"), appN = args.s("app"), fg = args.bool("fallback_foreground"), cfg = readConfigCached(for: ctx), execMode = cfg.execMode
+  if execMode == "background" && fg { return errRes("Foreground fallback blocked in 'background' mode", ["blockedByMode": "background", "action": action]) }
+  let winRec = resolveWindowRecord(appName: appN, windowId: exWid, pid: exPid), pidInfo = resolveRunningPid(appName: appN, explicitPid: exPid ?? winRec?.pid)
+  guard let tPid = pidInfo?.pid ?? winRec?.pid else { return errRes("Target application/pid not found") }
+  let tApp = pidInfo?.app ?? winRec?.app ?? "pid:\(tPid)", wid = exWid ?? winRec?.windowId ?? 0
+  if execMode == "guide" || execMode == "dry_run" {
+    let rect: (Double, Double, Double, Double)? = resolvePt(args, winRec).map { ($0.x - 22, $0.y - 22, 44, 44) } ?? winRec.map { (Double($0.bounds.origin.x), Double($0.bounds.origin.y), Double($0.bounds.width), Double($0.bounds.height)) }
+    return previewBlocked(mode: execMode, action: action, title: execMode == "guide" ? "👆 请手动 \(action) · \(tApp)" : "🧪 预演 \(action) · \(tApp)", extra: dict(["app": tApp, "pid": Int(tPid), "previewBounds": rect.map { ["x": ir($0.0), "y": ir($0.1), "w": ir($0.2), "h": ir($0.3)] }]), rect: rect, ctx: ctx)
+  }
+  return withCoordination(ctx: ctx, scope: scope, pids: [tPid], windowId: wid > 0 ? wid : nil, fg: fg) { _ in
+    if (action == "click" || action == "double_click"), let pt = resolvePt(args, winRec), let b = checkDestructiveAtPoint(pt, pid: tPid, action: action, ctx: ctx) { return b }
+    let chord = action == "key" ? parseKeyChord(args.s("keys") ?? "") : (action == "type" && (args.s("text") ?? "").contains(where: \.isNewline) ? (flags: [], keyCode: 36) : nil)
+    if let c = chord, let b = checkDestructiveKey(pid: tPid, chord: c, ctx: ctx) { return b }
+    if fg, let o = NSRunningApplication(processIdentifier: tPid), frontApp?.processIdentifier != tPid { o.activate(options: []); pause(0.08) }
     if isAbortActive() { return abortResult() }
-    markGuiActivity(); invalidateWindowListCache(); let modeStr = fg ? "foreground_polite" : "background_pid", speed = readActionSpeed(ctx)
-    let holdSec = speed == "fast" ? 0.005 : (speed == "slow" ? 0.030 : 0.015)
+    markGuiActivity(); invalidateWindowListCache()
+    let modeStr = fg ? "foreground_polite" : "background_pid", speed = cfg.actionSpeed, holdSec = speed == "fast" ? 0.005 : (speed == "slow" ? 0.030 : 0.015)
     switch action {
     case "click", "double_click", "right_click":
-        guard let pt = resolvePt(args, winRec) else { return (false, [:], "Missing x/y coordinates for \(action)") }
-        if fg { gCoordinator.updateExpectedCursor(pt, clientId: ctx.clientId) }
-        if speed == "slow" { emitHudEvent(["event": "annotate", "x": pt.x - 18, "y": pt.y - 18, "w": 36, "h": 36, "title": "👁️ 即将\(action) · \(tApp)", "style": "pulse", "duration": 0.9, "clear": false], ctx: ctx, ensureRunning: true); Thread.sleep(forTimeInterval: 0.25) }
-        let isR = (action == "right_click"), clicks = (action == "double_click") ? 2 : 1
-        let dnT: CGEventType = isR ? .rightMouseDown : .leftMouseDown, upT: CGEventType = isR ? .rightMouseUp : .leftMouseUp, btn: CGMouseButton = isR ? .right : .left
-        for cs in 1...clicks {
-            guard let dn = CGEvent(mouseEventSource: nil, mouseType: dnT, mouseCursorPosition: pt, mouseButton: btn), let up = CGEvent(mouseEventSource: nil, mouseType: upT, mouseCursorPosition: pt, mouseButton: btn) else { return (false, [:], "Failed to create CGEvent") }
-            dn.setIntegerValueField(.mouseEventClickState, value: Int64(cs)); up.setIntegerValueField(.mouseEventClickState, value: Int64(cs))
-            attachWindowFields(dn, wid); attachWindowFields(up, wid); postEv(dn, tPid, fg); Thread.sleep(forTimeInterval: holdSec); postEv(up, tPid, fg)
-            if cs < clicks { Thread.sleep(forTimeInterval: 0.04) }
-        }
-        emitHudEvent(["event": "action", "action": action, "title": "⚡ 后台\(isR ? "右键" : (clicks == 2 ? "双击" : "点击"))", "detail": "\(tApp) (\(Int(round(pt.x))), \(Int(round(pt.y))))", "status": "active", "quiet": true], ctx: ctx, ensureRunning: true)
-        return (true, ["ok": true, "action": action, "pid": Int(tPid), "app": tApp, "windowId": wid, "x": pt.x, "y": pt.y, "mode": modeStr, "actionSpeed": speed], nil)
+      guard let pt = resolvePt(args, winRec) else { return errRes("Missing x/y for \(action)") }
+      if fg { gCoordinator.updateExpectedCursor(pt, clientId: ctx.clientId) }
+      if speed == "slow" { emitHudEvent(["event": "annotate", "x": pt.x - 18, "y": pt.y - 18, "w": 36, "h": 36, "title": "👁️ 即将\(action) · \(tApp)", "style": "pulse", "duration": 0.9, "clear": false], ctx: ctx, ensureRunning: true); pause(0.25) }
+      let isR = (action == "right_click"), clicks = (action == "double_click") ? 2 : 1, btn: CGMouseButton = isR ? .right : .left
+      for cs in 1...clicks {
+        guard let dn = CGEvent(mouseEventSource: nil, mouseType: isR ? .rightMouseDown : .leftMouseDown, mouseCursorPosition: pt, mouseButton: btn),
+              let up = CGEvent(mouseEventSource: nil, mouseType: isR ? .rightMouseUp : .leftMouseUp, mouseCursorPosition: pt, mouseButton: btn) else { return errRes("CGEvent failed") }
+        for (ev, isUp) in [(dn, false), (up, true)] { ev.setIntegerValueField(.mouseEventClickState, value: Int64(cs)); attachWindowFields(ev, wid); if isUp { pause(holdSec) }; postEv(ev, tPid, fg) }
+        if cs < clicks { pause(0.04) }
+      }
+      hudAct(action, "⚡ 后台\(isR ? "右键" : (clicks == 2 ? "双击" : "点击"))", "\(tApp) (\(ir(pt.x)), \(ir(pt.y)))", ctx: ctx)
+      return okRes(["action": action, "pid": Int(tPid), "app": tApp, "windowId": wid, "x": pt.x, "y": pt.y, "mode": modeStr, "actionSpeed": speed])
     case "scroll":
-        let dy = Int32(clamping: args.int("delta_y") ?? -3), dx = Int32(clamping: args.int("delta_x") ?? 0)
-        guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return (false, [:], "Failed to create scroll CGEvent") }
-        if let pt = resolvePt(args, winRec) { ev.location = pt }; attachWindowFields(ev, wid); postEv(ev, tPid, fg)
-        emitHudEvent(["event": "action", "action": "scroll", "title": "↕️ 后台滚动", "detail": tApp, "status": "active", "quiet": true], ctx: ctx, ensureRunning: true)
-        return (true, ["ok": true, "action": "scroll", "pid": Int(tPid), "app": tApp, "deltaY": Int(dy), "deltaX": Int(dx)], nil)
+      let dy = Int32(clamping: args.int("delta_y") ?? -3), dx = Int32(clamping: args.int("delta_x") ?? 0)
+      guard let ev = CGEvent(scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: dy, wheel2: dx, wheel3: 0) else { return errRes("Scroll CGEvent failed") }
+      if let pt = resolvePt(args, winRec) { ev.location = pt }
+      attachWindowFields(ev, wid); postEv(ev, tPid, fg); hudAct("scroll", "↕️ 后台滚动", tApp, ctx: ctx)
+      return okRes(["action": "scroll", "pid": Int(tPid), "app": tApp, "deltaY": Int(dy), "deltaX": Int(dx)])
     case "type":
-        guard let text = args["text"] as? String else { return (false, [:], "Missing text parameter for type action") }
-        let reqMode = args.low("key_mode", "auto"), isRemote = isRemoteDesktopApp(pid: tPid, appName: tApp)
-        let asciiSeq = encodeAsciiScancodes(text)
-        let typingMode: String = {
-            if reqMode == "scancode" { return asciiSeq != nil ? "scancode" : "unicode" }
-            if reqMode == "paste" { return fg ? "paste" : "unicode" }
-            if reqMode == "unicode" { return "unicode" }
-            if isRemote {
-                if asciiSeq != nil && text.count <= 160 { return "scancode" }
-                if fg { return "paste" }
-            }
-            return "unicode"
-        }()
-        if typingMode == "scancode", let seq = asciiSeq {
-            let prevIme = fg ? switchToAsciiInputSourceTemporarily() : nil
-            if prevIme != nil { Thread.sleep(forTimeInterval: 0.015) }
-            var shiftHeld = false
-            defer {
-                if shiftHeld, let su = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: false) { su.flags = []; postEv(su, tPid, fg) }
-                restoreInputSource(prevIme)
-            }
-            let stepUs: useconds_t = speed == "fast" ? 1000 : (speed == "slow" ? 12000 : 2000)
-            for item in seq {
-                if isAbortActive() { return abortResult() }
-                if item.shift != shiftHeld {
-                    if let sev = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: item.shift) {
-                        sev.flags = item.shift ? [.maskShift] : []; postEv(sev, tPid, fg)
-                    }
-                    shiftHeld = item.shift
-                    usleep(800)
-                }
-                guard let dn = CGEvent(keyboardEventSource: nil, virtualKey: item.keyCode, keyDown: true),
-                      let up = CGEvent(keyboardEventSource: nil, virtualKey: item.keyCode, keyDown: false) else { return (false, [:], "Failed to create keyboard CGEvent") }
-                let fl: CGEventFlags = shiftHeld ? [.maskShift] : []
-                dn.flags = fl; up.flags = fl
-                postEv(dn, tPid, fg); postEv(up, tPid, fg)
-                usleep(stepUs)
-            }
-            emitHudEvent(["event": "action", "action": "type", "title": "⌨️ 硬件键码输入", "detail": "\(tApp) · \(text.count) 字符", "status": "active", "quiet": true], ctx: ctx, ensureRunning: true)
-            return (true, ["ok": true, "action": action, "pid": Int(tPid), "app": tApp, "length": text.count, "mode": modeStr, "typingMode": "scancode", "imeGuarded": prevIme != nil], nil)
+      guard let text = args.s("text") else { return errRes("Missing text") }
+      let req = args.low("key_mode", "auto"), seq = encodeAsciiScancodes(text)
+      let tMode = req == "scancode" ? (seq != nil ? "scancode" : "unicode") : (req == "paste" ? (fg ? "paste" : "unicode") : (req == "unicode" ? "unicode" : (isRemoteDesktopApp(pid: tPid, appName: tApp) ? (seq != nil && text.count <= 160 ? "scancode" : (fg ? "paste" : "unicode")) : "unicode")))
+      if tMode == "scancode", let seq = seq {
+        let prevIme = fg ? switchToAsciiIme() : nil
+        if prevIme != nil { pause(0.015) }
+        var shiftHeld = false
+        defer {
+          if shiftHeld, let su = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: false) { su.flags = []; postEv(su, tPid, fg) }
+          if let s = prevIme { _ = runOnMainSync { _ = TISSelectInputSource(s) } }
         }
-        if typingMode == "paste" {
-            let pb = NSPasteboard.general
-            let prevStr = pb.string(forType: .string)
-            pb.clearContents(); pb.setString(text, forType: .string)
-            defer {
-                Thread.sleep(forTimeInterval: 0.18)
-                pb.clearContents()
-                if let ps = prevStr { pb.setString(ps, forType: .string) }
-            }
-            let pasteChord = parseKeyChord(args.str("paste_keys") ?? "cmd+v") ?? (flags: [.maskCommand], keyCode: 9)
-            guard let dn = CGEvent(keyboardEventSource: nil, virtualKey: pasteChord.keyCode, keyDown: true),
-                  let up = CGEvent(keyboardEventSource: nil, virtualKey: pasteChord.keyCode, keyDown: false) else { return (false, [:], "Failed to create paste CGEvent") }
-            dn.flags = pasteChord.flags; up.flags = []; postEv(dn, tPid, fg); Thread.sleep(forTimeInterval: 0.015); postEv(up, tPid, fg)
-            emitHudEvent(["event": "action", "action": "paste", "title": "📋 瞬时粘贴输入", "detail": "\(tApp) · \(text.count) 字符", "status": "active", "quiet": true], ctx: ctx, ensureRunning: true)
-            return (true, ["ok": true, "action": action, "pid": Int(tPid), "app": tApp, "length": text.count, "mode": modeStr, "typingMode": "paste"], nil)
+        let stepUs: useconds_t = speed == "fast" ? 1000 : (speed == "slow" ? 12000 : 2000)
+        for item in seq {
+          if isAbortActive() { return abortResult() }
+          if item.shift != shiftHeld {
+            if let sev = CGEvent(keyboardEventSource: nil, virtualKey: 56, keyDown: item.shift) { sev.flags = item.shift ? [.maskShift] : []; postEv(sev, tPid, fg) }
+            shiftHeld = item.shift; usleep(800)
+          }
+          let fl: CGEventFlags = shiftHeld ? [.maskShift] : []
+          guard postKeyPair(item.keyCode, downFlags: fl, upFlags: fl, pid: tPid, fg: fg) else { return errRes("Keyboard CGEvent failed") }
+          usleep(stepUs)
         }
-        for var sl in utf16Chunks(text) {
-            if isAbortActive() { return abortResult() }
-            guard let dn = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true), let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { return (false, [:], "Failed to create keyboard CGEvent") }
-            dn.flags = []; up.flags = []; sl.withUnsafeMutableBufferPointer { dn.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress); up.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress) }
-            postEv(dn, tPid, fg); postEv(up, tPid, fg)
-        }
-        emitHudEvent(["event": "action", "action": "type", "title": "⌨️ 后台输入", "detail": "\(tApp) · \(text.count) 字符", "status": "active", "quiet": true], ctx: ctx, ensureRunning: true)
-        return (true, ["ok": true, "action": action, "pid": Int(tPid), "app": tApp, "length": text.count, "mode": modeStr, "typingMode": "unicode"], nil)
+        hudAct("type", "⌨️ 硬件键码输入", "\(tApp) · \(text.count) 字符", ctx: ctx)
+        return okRes(["action": action, "pid": Int(tPid), "app": tApp, "length": text.count, "mode": modeStr, "typingMode": "scancode", "imeGuarded": prevIme != nil])
+      }
+      if tMode == "paste" {
+        let pb = NSPasteboard.general, prevStr = pb.string(forType: .string)
+        pb.clearContents(); pb.setString(text, forType: .string)
+        defer { pause(0.18); pb.clearContents(); if let ps = prevStr { pb.setString(ps, forType: .string) } }
+        let ch = parseKeyChord(args.str("paste_keys") ?? "cmd+v") ?? (flags: [.maskCommand], keyCode: 9)
+        guard postKeyPair(ch.keyCode, downFlags: ch.flags, upFlags: [], pid: tPid, fg: fg, holdSec: 0.015) else { return errRes("Paste CGEvent failed") }
+        hudAct("paste", "📋 瞬时粘贴输入", "\(tApp) · \(text.count) 字符", ctx: ctx)
+        return okRes(["action": action, "pid": Int(tPid), "app": tApp, "length": text.count, "mode": modeStr, "typingMode": "paste"])
+      }
+      for var sl in utf16Chunks(text) {
+        if isAbortActive() { return abortResult() }
+        guard let dn = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: true), let up = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: false) else { return errRes("Keyboard CGEvent failed") }
+        (dn.flags, up.flags) = ([], [])
+        sl.withUnsafeMutableBufferPointer { dn.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress); up.keyboardSetUnicodeString(stringLength: $0.count, unicodeString: $0.baseAddress) }
+        postEv(dn, tPid, fg); postEv(up, tPid, fg)
+      }
+      hudAct("type", "⌨️ 后台输入", "\(tApp) · \(text.count) 字符", ctx: ctx)
+      return okRes(["action": action, "pid": Int(tPid), "app": tApp, "length": text.count, "mode": modeStr, "typingMode": "unicode"])
     case "key":
-        guard let keys = args["keys"] as? String, let ch = parseKeyChord(keys) else { return (false, [:], "Invalid or missing keys parameter") }
-        guard let dn = CGEvent(keyboardEventSource: nil, virtualKey: ch.keyCode, keyDown: true), let up = CGEvent(keyboardEventSource: nil, virtualKey: ch.keyCode, keyDown: false) else { return (false, [:], "Failed to create keyboard CGEvent") }
-        dn.flags = ch.flags; up.flags = []; postEv(dn, tPid, fg); Thread.sleep(forTimeInterval: 0.015); postEv(up, tPid, fg)
-        emitHudEvent(["event": "action", "action": "hotkey", "title": "⌨️ 后台按键", "detail": tApp, "status": "active", "quiet": true], ctx: ctx, ensureRunning: true)
-        return (true, ["ok": true, "action": "key", "pid": Int(tPid), "app": tApp, "keys": keys, "mode": modeStr], nil)
-    default: return (false, [:], "Unsupported bg_input action: \(action)")
+      guard let keys = args.s("keys"), let ch = parseKeyChord(keys) else { return errRes("Invalid or missing keys") }
+      guard postKeyPair(ch.keyCode, downFlags: ch.flags, upFlags: [], pid: tPid, fg: fg, holdSec: 0.015) else { return errRes("Keyboard CGEvent failed") }
+      hudAct("hotkey", "⌨️ 后台按键", tApp, ctx: ctx)
+      return okRes(["action": "key", "pid": Int(tPid), "app": tApp, "keys": keys, "mode": modeStr])
+    default: return errRes("Unsupported bg_input action: \(action)")
     }
+  }
 }
-private func performAxAction(_ args: [String: Any], ctx: ClientContext) -> ToolRes {
-    if isAbortActive() { return abortResult() }
-    let action = args.low("action", "press"), execMode = readExecMode(ctx)
-    let explicitPid = resolveRunningPid(appName: args["app"] as? String, explicitPid: args.i32("pid"))?.pid
-    let lockPid = explicitPid ?? (ctx.axStore.target.pid > 0 ? ctx.axStore.target.pid : nil)
-    let isPreview = (execMode == "guide" || execMode == "dry_run")
-    if !isPreview, let lp = lockPid {
-        if let blocked = gCoordinator.waitForNoConflictingLease(clientId: ctx.clientId, needsForeground: false, pids: [lp], windowId: nil, waitMs: ctx.lockTimeoutMs) { return blocked }
-    }
-    var heldPids: [Int32] = []
-    if !isPreview, let lp = lockPid {
-        let lr = gCoordinator.acquirePidLocks(clientId: ctx.clientId, pids: [lp], waitMs: ctx.lockTimeoutMs)
-        if let err = lr.error { return err }
-        heldPids = lr.acquired
-    }
-    defer { gCoordinator.releasePidLocks(clientId: ctx.clientId, pids: heldPids) }
-    if !isPreview { gCoordinator.beginMutatingOp(clientId: ctx.clientId) }
-    defer { if !isPreview { gCoordinator.endMutatingOp(clientId: ctx.clientId) } }
 
-    var targetEl: AXUIElement?
-    if let ref = args["ref"] as? String, !ref.isEmpty {
-        targetEl = ctx.axStore.get(ref, expectedPid: explicitPid)
-        guard targetEl != nil else { return (false, [:], "Unknown or expired AX ref '\(ref)'. Call ax_tree first.") }
+let _axPerformTable: [String: (cf: String, hAct: String, hTitle: String)] = ["press": (kAXPressAction, "perform_action", "⚡ 后台点击控件"), "confirm": (kAXConfirmAction, "perform_action", "⚡ 后台确认控件"), "show_menu": (kAXShowMenuAction, "menu", "⚡ 后台展开菜单"), "raise": (kAXRaiseAction, "window", "🪟 后台前置窗口")]
+func performAxAction(_ args: Dict, ctx: ClientContext, scope: CoordScope = CoordScope()) -> ToolRes {
+  if isAbortActive() { return abortResult() }
+  let action = args.low("action", "press"), execMode = readConfigCached(for: ctx).execMode, isPreview = (execMode == "guide" || execMode == "dry_run")
+  let explicitPid = resolveRunningPid(appName: args.s("app"), explicitPid: args.i32("pid"))?.pid, lockPid = explicitPid ?? (ctx.axStore.target.pid > 0 ? ctx.axStore.target.pid : nil)
+  func runBody() -> ToolRes {
+    let el: AXUIElement
+    if let ref = args.s("ref"), !ref.isEmpty {
+      guard let found = ctx.axStore.get(ref, expectedPid: explicitPid) else { return errRes("Unknown or expired AX ref '\(ref)'. Call ax_tree first.") }
+      el = found
     } else {
-        guard let pInfo = resolveRunningPid(appName: args["app"] as? String, explicitPid: args.i32("pid")), let q = args.str("query"), !q.isEmpty else { return (false, [:], "Provide either 'ref' or ('app'/'pid' + 'query')") }
-        let (nodes, map, _) = collectAxTree(pid: pInfo.pid, windowTitle: args["window_title"] as? String, query: q, maxDepth: 6, maxNodes: (args.str("role") ?? "").isEmpty ? 1 : 20, interactiveOnly: false, includeActions: false)
-        if let rf = args.str("role"), !rf.isEmpty {
-            guard let m = nodes.first(where: { ($0["role"] as? String) == rf }), let ref = m["ref"] as? String else { return (false, [:], "No matching AX element for query '\(q)' with role '\(rf)'") }
-            targetEl = map[ref]
-        } else { targetEl = map["e1"] }
-        guard targetEl != nil else { return (false, [:], "No matching AX element for query '\(q)'") }
+      guard let pi = resolveRunningPid(appName: args.s("app"), explicitPid: args.i32("pid")), let q = args.str("query"), !q.isEmpty else { return errRes("Provide 'ref' or ('app'/'pid' + 'query')") }
+      guard let hit = findAxMatch(pid: pi.pid, windowTitle: args.s("window_title"), query: q, role: args.str("role")) else { return errRes("No matching AX element for '\(q)'") }
+      el = hit.el
     }
-    guard let el = targetEl else { return (false, [:], "AX element missing") }
-    let at = fetchBatchAx(el, includeChildren: action == "press" || action == "confirm")
-    if execMode == "guide" || execMode == "dry_run" {
-        let lbl = clipStr(at.title) ?? clipStr(at.desc) ?? (at.role.isEmpty ? action : at.role)
-        let rect = at.frame.flatMap { f in f["x"].flatMap { x in f["y"].flatMap { y in f["w"].flatMap { w in f["h"].map { (Double(x), Double(y), Double(w), Double($0)) } } } } }
-        var extra: [String: Any] = ["elementTitle": lbl]; if let fr = at.frame { extra["frame"] = fr }
-        return previewBlocked(mode: execMode, action: action, title: execMode == "guide" ? "👆 请手动操作：\(lbl)" : "🧪 预演 \(action)：\(lbl)", extra: extra, rect: rect, ctx: ctx)
+    let at = fetchAx(el, kids: action == "press" || action == "confirm")
+    if isPreview {
+      let lbl = clipStr(at.title) ?? clipStr(at.desc) ?? (at.role.isEmpty ? action : at.role)
+      let rect = at.frame.flatMap { f in f["x"].flatMap { x in f["y"].flatMap { y in f["w"].flatMap { w in f["h"].map { (Double(x), Double(y), Double(w), Double($0)) } } } } }
+      return previewBlocked(mode: execMode, action: action, title: execMode == "guide" ? "👆 请手动操作：\(lbl)" : "🧪 预演 \(action)：\(lbl)", extra: dict(["elementTitle": lbl, "frame": at.frame]), rect: rect, ctx: ctx)
     }
-    if action == "press" || action == "confirm" {
-        let (hay, lbl) = destructiveTextHaystack(el, at: at), allowLlm = ctx.envAllowLlmConfirm && args.bool("confirmed")
-        if isDestructiveText(hay), let blocked = runConfirmGate(label: lbl, detail: "AX \(action)", action: action, frame: at.frame, allowLlmConfirm: allowLlm, ctx: ctx) { return blocked }
-    }
+    if (action == "press" || action == "confirm"), let b = gateAxEl(el, at, detail: "AX \(action)", action: action, allowLlm: ctx.env["MAC_CONTROL_ALLOW_LLM_CONFIRM"] == "1" && args.bool("confirmed"), ctx: ctx) { return b }
     markGuiActivity(); invalidateWindowListCache()
     let err: AXError, hAct: String, hTitle: String; var hDet: String? = nil
-    switch action {
-    case "press": err = AXUIElementPerformAction(el, kAXPressAction as CFString); hAct = "perform_action"; hTitle = "⚡ 后台点击控件"
-    case "confirm": err = AXUIElementPerformAction(el, kAXConfirmAction as CFString); hAct = "perform_action"; hTitle = "⚡ 后台确认控件"
-    case "show_menu": err = AXUIElementPerformAction(el, kAXShowMenuAction as CFString); hAct = "menu"; hTitle = "⚡ 后台展开菜单"
-    case "raise": err = AXUIElementPerformAction(el, kAXRaiseAction as CFString); hAct = "window"; hTitle = "🪟 后台前置窗口"
-    case "focus": err = AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue); hAct = "perform_action"; hTitle = "⚡ 后台聚焦控件"
-    case "set_value": guard let v = args["value"] as? String else { return (false, [:], "Missing 'value' parameter for set_value") }; err = AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, v as CFString); hAct = "set_value"; hTitle = "⚡ 后台设值"; hDet = "\(v.count) 字符"
-    default: return (false, [:], "Unsupported ax_action '\(action)'")
-    }
-    var ev: [String: Any] = ["event": "action", "action": hAct, "title": hTitle, "status": "active", "quiet": true]; if let d = hDet { ev["detail"] = d }; emitHudEvent(ev, ctx: ctx, ensureRunning: true)
-    return err == .success ? (true, ["ok": true, "action": action, "role": at.role], nil) : (false, ["ok": false, "action": action, "axError": Int(err.rawValue)], "AX action '\(action)' failed with AXError \(err.rawValue)")
+    if let spec = _axPerformTable[action] { (err, hAct, hTitle) = (AXUIElementPerformAction(el, spec.cf as CFString), spec.hAct, spec.hTitle) }
+    else if action == "focus" { (err, hAct, hTitle) = (AXUIElementSetAttributeValue(el, kAXFocusedAttribute as CFString, kCFBooleanTrue), "perform_action", "⚡ 后台聚焦控件") }
+    else if action == "set_value" {
+      guard let v = args.s("value") else { return errRes("Missing 'value' for set_value") }
+      (err, hAct, hTitle, hDet) = (AXUIElementSetAttributeValue(el, kAXValueAttribute as CFString, v as CFString), "set_value", "⚡ 后台设值", "\(v.count) 字符")
+    } else { return errRes("Unsupported ax_action '\(action)'") }
+    hudAct(hAct, hTitle, hDet, ctx: ctx)
+    return err == .success ? okRes(["action": action, "role": at.role]) : errRes("AX action '\(action)' failed (\(err.rawValue))", ["action": action, "axError": Int(err.rawValue)])
+  }
+  return isPreview ? runBody() : withCoordination(ctx: ctx, scope: scope, pids: lockPid.map { [$0] } ?? []) { _ in runBody() }
 }
 
-// MARK: - MCP Tools: annotate, wait_for_change, capture, status, lease, batch
-private func runAnnotateTool(_ args: [String: Any], ctx: ClientContext) -> ToolRes {
-    if args.bool("clear") { return (true, ["ok": true, "clear": true, "delivered": emitHudEvent(["event": "annotate", "clear": true], ctx: ctx)], nil) }
-    guard let x = args.dbl("x"), let y = args.dbl("y"), let w = args.dbl("width") ?? args.dbl("w"), let h = args.dbl("height") ?? args.dbl("h"), w > 0, h > 0 else { return (false, [:], "Provide valid x, y, width, height (>0) or clear: true") }
-    let rs = args.low("style", "box"), style = (rs == "circle" || rs == "pulse") ? rs : "box", dur = min(15, max(0.5, args.dbl("duration_sec") ?? 4)), lbl = clipStr(args["label"] as? String, limit: 80)
-    var ev: [String: Any] = ["event": "annotate", "x": x, "y": y, "w": w, "h": h, "style": style, "duration": dur, "clear": false]; if let l = lbl { ev["title"] = l }
-    var info: [String: Any] = ["ok": true, "clear": false, "delivered": emitHudEvent(ev, ctx: ctx, ensureRunning: true, waitSocketMs: 120), "style": style, "durationSec": dur, "bounds": ["x": x, "y": y, "width": w, "height": h]]
-    if let l = lbl { info["label"] = l }; return (true, info, nil)
+func runAnnotateTool(_ args: Dict, ctx: ClientContext) -> ToolRes {
+  if args.bool("clear") { return okRes(["clear": true, "delivered": emitHudEvent(["event": "annotate", "clear": true], ctx: ctx)]) }
+  guard let x = args.dbl("x"), let y = args.dbl("y"), let w = args.dbl("width") ?? args.dbl("w"), let h = args.dbl("height") ?? args.dbl("h"), w > 0, h > 0 else { return errRes("Provide valid x, y, width, height (>0) or clear: true") }
+  let rs = args.low("style", "box"), style = (rs == "circle" || rs == "pulse") ? rs : "box", dur = args.clampD("duration_sec", 0.5, 15, 4), lbl = clipStr(args.s("label"), limit: 80)
+  let del = emitHudEvent(dict(["event": "annotate", "x": x, "y": y, "w": w, "h": h, "style": style, "duration": dur, "clear": false, "title": lbl]), ctx: ctx, ensureRunning: true, waitSocketMs: 120)
+  return okRes(["clear": false, "delivered": del, "style": style, "durationSec": dur, "bounds": ["x": x, "y": y, "width": w, "height": h], "label": lbl])
 }
-private func runLeaseTool(_ args: [String: Any], ctx: ClientContext) -> ToolRes {
-    let action = args.low("action")
-    switch action {
-    case "list":
-        return (true, gCoordinator.listLeases(callerClientId: ctx.clientId), nil)
-    case "acquire":
-        let rawScope = args.low("scope")
-        let exWid = args.int("window_id"), exPid = args.i32("pid"), appN = args.str("app")
-        let scope = !rawScope.isEmpty ? rawScope : (exWid != nil ? "window" : "app")
-        guard ["app", "window", "foreground"].contains(scope) else { return (false, [:], "Invalid lease scope '\(scope)'; expected app, window, or foreground") }
-        var pid: Int32 = 0, wid = exWid ?? 0, appName = appN ?? ""
-        if scope != "foreground" {
-            let winRec = resolveWindowRecord(appName: appN, windowId: exWid, pid: exPid)
-            let pInfo = resolveRunningPid(appName: appN, explicitPid: exPid ?? winRec?.pid)
-            pid = pInfo?.pid ?? winRec?.pid ?? 0
-            if wid == 0, scope == "window" { wid = winRec?.windowId ?? 0 }
-            appName = pInfo?.app ?? winRec?.app ?? appName
-            guard pid > 0 || wid > 0 else { return (false, [:], "Target app/pid/window_id not found for \(scope) lease") }
-        }
-        let ttl = args.dbl("ttl_sec") ?? 15.0, waitMs = min(30000, max(0, args.int("wait_ms") ?? 5000))
-        return gCoordinator.acquireLease(clientId: ctx.clientId, scope: scope, pid: pid, windowId: wid, app: appName, ttlSec: ttl, waitMs: waitMs, reason: args.str("reason"))
-    case "renew":
-        guard let lid = args.str("lease_id"), !lid.isEmpty else { return (false, [:], "Missing required parameter: lease_id") }
-        return gCoordinator.renewLease(clientId: ctx.clientId, leaseId: lid, ttlSec: args.dbl("ttl_sec") ?? 15.0)
-    case "release":
-        let lid = args.str("lease_id"), sc = args.low("scope")
-        let pInfo = resolveRunningPid(appName: args.str("app"), explicitPid: args.i32("pid"))
-        return gCoordinator.releaseLease(clientId: ctx.clientId, leaseId: lid, scope: sc.isEmpty ? nil : sc, pid: pInfo?.pid ?? args.i32("pid"), windowId: args.int("window_id"))
-    default:
-        return (false, [:], "Unsupported lease action '\(action)'; expected acquire, renew, release, or list")
+func runLeaseTool(_ args: Dict, ctx: ClientContext) -> ToolRes {
+  switch args.low("action") {
+  case "list": return (true, gCoordinator.listLeases(callerClientId: ctx.clientId), nil)
+  case "acquire":
+    let rs = args.low("scope"), exWid = args.int("window_id"), exPid = args.i32("pid"), appN = args.str("app"), scope = !rs.isEmpty ? rs : (exWid != nil ? "window" : "app")
+    guard ["app", "window", "foreground"].contains(scope) else { return errRes("Invalid lease scope '\(scope)'") }
+    var pid: Int32 = 0, wid = exWid ?? 0, appName = appN ?? ""
+    if scope != "foreground" {
+      let w = resolveWindowRecord(appName: appN, windowId: exWid, pid: exPid), p = resolveRunningPid(appName: appN, explicitPid: exPid ?? w?.pid)
+      (pid, wid, appName) = (p?.pid ?? w?.pid ?? 0, (wid == 0 && scope == "window") ? (w?.windowId ?? 0) : wid, p?.app ?? w?.app ?? appName)
+      guard (scope == "app" && pid > 0) || (scope == "window" && wid > 0) else { return errRes("Target not found for \(scope) lease") }
     }
+    return gCoordinator.acquireLease(clientId: ctx.clientId, scope: scope, pid: pid, windowId: wid, app: appName, ttlSec: args.dbl("ttl_sec") ?? 15.0, waitMs: args.clamp("wait_ms", 0, 30000, 5000), reason: args.str("reason"))
+  case "renew":
+    guard let lid = args.str("lease_id"), !lid.isEmpty else { return errRes("Missing lease_id") }
+    return gCoordinator.renewLease(clientId: ctx.clientId, leaseId: lid, ttlSec: args.dbl("ttl_sec") ?? 15.0)
+  case "release":
+    let sc = args.low("scope"), pi = resolveRunningPid(appName: args.str("app"), explicitPid: args.i32("pid"))
+    return gCoordinator.releaseLease(clientId: ctx.clientId, leaseId: args.str("lease_id"), scope: sc.isEmpty ? nil : sc, pid: pi?.pid ?? args.i32("pid"), windowId: args.int("window_id"))
+  default: return errRes("Unsupported lease action '\(args.low("action"))'")
+  }
 }
-private func waitTarget(_ args: [String: Any]) -> (winRec: WindowRecord?, wid: Int?, disp: Int, region: [String: Any]?) {
-    let exWid = args.int("window_id"), appN = args.str("app")
-    let rec = (exWid != nil || !(appN ?? "").isEmpty) ? resolveWindowRecord(appName: appN, windowId: exWid, pid: nil) : nil
-    return (rec, exWid ?? rec?.windowId, args.int("display") ?? 1, args["region"] as? [String: Any])
-}
-private func sampleFrame(_ t: (winRec: WindowRecord?, wid: Int?, disp: Int, region: [String: Any]?)) -> FrameSample? {
-    let targetKey = t.wid.map { "win:\($0)" } ?? "disp:\(t.disp)"
-    if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess(), !isStreamCooling(targetKey, CFAbsoluteTimeGetCurrent()) {
-        if let s = WarmStreamManager.shared.grabSample(windowId: t.wid, winRec: t.winRec, displayIndex: t.disp, region: t.region) { return s }
-        markStreamCooldown(targetKey)
+func sampleFrame(_ t: CapTarget) -> FrameSample? {
+  if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess(), !isStreamCooling(t.key, nowT()) {
+    if let f = WarmStreamManager.shared.slot(for: t, create: true)?.ensureFrame(t, scale: 1.0, maxW: nil, allowStatic: true) {
+      return samplePixelBuffer(f.pb, lw: f.lw, lh: f.lh, region: t.reg)
     }
-    guard let raw = captureRawCGImage(windowId: t.wid, winRec: t.winRec, displayIndex: t.disp, format: "jpeg", scale: 1.0, allowStatic: true) else { return nil }
-    let h = computeDHash(cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: t.region, maxWidth: nil).image)
-    return FrameSample(dhash: h, exact: h, pw: raw.image.width, ph: raw.image.height)
+    markStreamCooldown(t.key)
+  }
+  guard let raw = captureRawCGImage(t, format: "jpeg", scale: 1.0, allowStatic: true) else { return nil }
+  let h = computeDHashAndBlank(cropResizeAndSom(raw.image, lw: raw.lw, lh: raw.lh, region: t.reg, maxW: nil).image).hash
+  return FrameSample(dhash: h, exact: h, pw: raw.image.width, ph: raw.image.height)
 }
-private typealias WaitBaseline = (wid: Int?, disp: Int, sample: FrameSample)
-private func captureWaitBaseline(_ args: [String: Any]) -> WaitBaseline? { let t = waitTarget(args); return sampleFrame(t).map { (t.wid, t.disp, $0) } }
-private func runWaitForChangeStep(_ args: [String: Any], baseline: WaitBaseline? = nil) -> ToolRes {
+func captureWaitBaseline(_ args: Dict) -> WaitBaseline? { let t = resolveTarget(args).target; return sampleFrame(t).map { (t.wid, t.disp, $0) } }
+func runWaitForChangeStep(_ args: Dict, baseline: WaitBaseline? = nil) -> ToolRes {
+  if isAbortActive() { return abortResult() }
+  let toMs = args.clamp("timeout_ms", 100, 10000, 2500), stMs = args.clamp("settle_ms", 0, 2000, 150), poMs = args.clamp("poll_ms", 20, 500, 40), minH = args.clamp("min_hamming", 1, 32, 3)
+  let allowMinor = args.int("min_hamming") == nil, target = resolveTarget(args).target
+  guard let base = baseline.flatMap({ $0.wid == target.wid && $0.disp == target.disp ? $0.sample : nil }) ?? sampleFrame(target) else { return errRes("Unable to capture baseline frame") }
+  var prev = base, saw = false, minor = false, settled = false, lastCh = nowT(), lastExact = lastCh
+  let t0 = lastCh
+  while (nowT() - t0) < Double(toMs) / 1000 {
     if isAbortActive() { return abortResult() }
-    let toMs = min(10000, max(100, args.int("timeout_ms") ?? 2500)), stMs = min(2000, max(0, args.int("settle_ms") ?? 150)), poMs = min(500, max(20, args.int("poll_ms") ?? 40)), minH = min(32, max(1, args.int("min_hamming") ?? 3))
-    let allowMinor = args.int("min_hamming") == nil, minorAfter = 0.8, target = waitTarget(args)
-    let pre = baseline.flatMap { $0.wid == target.wid && $0.disp == target.disp ? $0.sample : nil }
-    guard let base = pre ?? sampleFrame(target) else { return (false, ["ok": false], "Unable to capture baseline frame") }
-    var prev = base, saw = false, minor = false, settled = false; let t0 = CFAbsoluteTimeGetCurrent(); var lastCh = t0, lastExact = t0
-    while (CFAbsoluteTimeGetCurrent() - t0) < Double(toMs) / 1000 {
-        if isAbortActive() { return abortResult() }
-        Thread.sleep(forTimeInterval: Double(poMs) / 1000); guard let cur = sampleFrame(target) else { continue }; let now = CFAbsoluteTimeGetCurrent()
-        let sameSize = cur.pw == base.pw && cur.ph == base.ph
-        if cur.exact != prev.exact { lastExact = now }
-        if !saw {
-            if hammingDistance(cur.dhash, base.dhash) >= minH { saw = true; lastCh = now; if stMs == 0 { prev = cur; settled = true; break } }
-            else if allowMinor, sameSize, cur.exact != base.exact, now - t0 >= minorAfter, now - lastExact >= Double(stMs) / 1000 { saw = true; minor = true; settled = true; prev = cur; break }
-        }
-        else if hammingDistance(cur.dhash, prev.dhash) > 1 { lastCh = now }
-        else if (now - lastCh) >= Double(stMs) / 1000 { prev = cur; settled = true; break }
-        prev = cur
-    }
-    var info: [String: Any] = ["ok": true, "changed": saw, "settled": settled, "timedOut": !settled, "waitedMs": msSince(t0), "settleMs": stMs, "frameHash": dHashHex(prev.dhash)]
-    if saw { info["changeScale"] = minor ? "minor" : "major" }
-    return (true, info, nil)
+    pause(Double(poMs) / 1000)
+    guard let cur = sampleFrame(target) else { continue }
+    let now = nowT()
+    if cur.exact != prev.exact { lastExact = now }
+    if !saw {
+      if hamming(cur.dhash, base.dhash) >= minH { (saw, lastCh) = (true, now); if stMs == 0 { (prev, settled) = (cur, true); break } }
+      else if allowMinor, cur.pw == base.pw && cur.ph == base.ph, cur.exact != base.exact, now - t0 >= 0.8, now - lastExact >= Double(stMs) / 1000 { (saw, minor, settled, prev) = (true, true, true, cur); break }
+    } else if hamming(cur.dhash, prev.dhash) > 1 { lastCh = now }
+    else if (now - lastCh) >= Double(stMs) / 1000 { (prev, settled) = (cur, true); break }
+    prev = cur
+  }
+  return okRes(["changed": saw, "settled": settled, "timedOut": !settled, "waitedMs": msSince(t0), "settleMs": stMs, "frameHash": dHashHex(prev.dhash), "changeScale": saw ? (minor ? "minor" : "major") : nil])
 }
-private func compactAxNodes(_ nodes: [[String: Any]], verbose: Bool) -> [[String: Any]] {
-    if verbose { return nodes }
-    return nodes.map { n in
-        var o = n
-        if (o["enabled"] as? Bool) == true { o["enabled"] = nil }; if (o["focused"] as? Bool) == false { o["focused"] = nil }
-        if o["cx"] != nil { o["frame"] = nil }
-        if let a = o["actions"] as? [String] { let k = a.filter { $0 != "AXShowMenu" && $0 != "AXScrollToVisible" && !$0.contains("\n") }; o["actions"] = k.isEmpty ? nil : k }
-        return o
-    }
+func compactAxNodes(_ nodes: [Dict], verbose: Bool) -> [Dict] {
+  verbose ? nodes : nodes.map { n in
+    var o = n
+    if (o["enabled"] as? Bool) == true { o["enabled"] = nil }
+    if (o["focused"] as? Bool) == false { o["focused"] = nil }
+    if o["cx"] != nil { o["frame"] = nil }
+    if let a = o["actions"] as? [String] { let k = a.filter { $0 != "AXShowMenu" && $0 != "AXScrollToVisible" && !$0.contains("\n") }; o["actions"] = k.isEmpty ? nil : k }
+    return o
+  }
 }
-private func screenTextLines(_ hits: [OcrHit]) -> [String] { hits.map { "\($0.text.count > 80 ? $0.text.prefix(80) + "…" : $0.text) @\($0.cx),\($0.cy)" } }
-private func observeFrontmost() -> ToolRes {
-    if isAbortActive() { return abortResult() }
-    guard let fm = NSWorkspace.shared.frontmostApplication else { return (false, [:], "No frontmost app") }
-    let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] ?? [], screen = displayInfoForIndex(1)?.bounds ?? .zero
-    let rects = raw.compactMap { w -> CGRect? in
-        guard (w[kCGWindowOwnerPID as String] as? NSNumber)?.int32Value == fm.processIdentifier, (w[kCGWindowAlpha as String] as? NSNumber)?.doubleValue ?? 1 > 0, let b = w[kCGWindowBounds as String] as? [String: Any] else { return nil }
-        let r = CGRect(x: b.dbl("X") ?? 0, y: b.dbl("Y") ?? 0, width: b.dbl("Width") ?? 0, height: b.dbl("Height") ?? 0).intersection(screen); return r.width >= 40 && r.height >= 40 ? r : nil
-    }
-    var args: [String: Any] = [:]
-    if let f = rects.first { let u = rects.dropFirst().reduce(f) { $0.union($1) }; args["region"] = ["x": Double(u.minX - screen.minX), "y": Double(u.minY - screen.minY), "width": Double(u.width), "height": Double(u.height)] }
-    let target = waitTarget(args), t0 = CFAbsoluteTimeGetCurrent()
-    var last = sampleFrame(target)?.dhash, stable = false
-    while !stable, CFAbsoluteTimeGetCurrent() - t0 < 0.55 {
-        Thread.sleep(forTimeInterval: 0.045)
-        let cur = sampleFrame(target)?.dhash
-        stable = (cur != nil && last != nil && hammingDistance(cur!, last!) <= 1)
-        last = cur
-    }
-    var ocrArgs = args; ocrArgs["max_width"] = 1440
-    guard let r = captureAndOcrTarget(ocrArgs, preferWarm: true) else { return (false, [:], "Unable to capture the frontmost app") }
-    return (true, ["ok": true, "app": fm.localizedName ?? "", "settled": stable, "screenText": screenTextLines(r.hits), "elapsedMs": msSince(t0)], nil)
+func screenTextLines(_ hits: [OcrHit]) -> [String] { hits.map { "\($0.text.count > 80 ? $0.text.prefix(80) + "…" : $0.text) @\($0.cx),\($0.cy)" } }
+func observeFrontmost() -> ToolRes {
+  if isAbortActive() { return abortResult() }
+  guard let app = frontApp else { return errRes("No frontmost app") }
+  let raw = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [Dict] ?? [], screen = displayInfo(1)?.bounds ?? .zero
+  let rects = raw.compactMap { w -> CGRect? in
+    guard w.i32(kCGWindowOwnerPID as String) == app.processIdentifier, (w.dbl(kCGWindowAlpha as String) ?? 1) > 0, let b = w.dict(kCGWindowBounds as String) else { return nil }
+    let r = CGRect(x: b.dbl("X") ?? 0, y: b.dbl("Y") ?? 0, width: b.dbl("Width") ?? 0, height: b.dbl("Height") ?? 0).intersection(screen)
+    return r.width >= 40 && r.height >= 40 ? r : nil
+  }
+  let region = rects.first.map { f -> Dict in let u = rects.dropFirst().reduce(f) { $0.union($1) }; return ["x": Double(u.minX - screen.minX), "y": Double(u.minY - screen.minY), "width": Double(u.width), "height": Double(u.height)] }
+  let args = dict(["max_width": 1440, "region": region]), target = resolveTarget(args).target, t0 = nowT()
+  var last = sampleFrame(target)?.dhash, stable = false
+  while !stable, nowT() - t0 < 0.55 { pause(0.045); let cur = sampleFrame(target)?.dhash; (stable, last) = (cur != nil && last != nil && hamming(cur!, last!) <= 1, cur) }
+  guard let r = captureAndOcrTarget(args, preferWarm: true) else { return errRes("Unable to capture frontmost app") }
+  return okRes(["app": app.localizedName ?? "", "settled": stable, "screenText": screenTextLines(r.hits), "elapsedMs": msSince(t0)])
 }
-private func observeTree(pid: Int32, windowTitle: String?, maxNodes: Int, ctx: ClientContext, useDiff: Bool = true) -> [String: Any] {
-    let t0 = CFAbsoluteTimeGetCurrent(); var last = "", nodes: [[String: Any]] = [], map: [String: AXUIElement] = [:], stable = false, pass = 0
-    repeat {
-        Thread.sleep(forTimeInterval: pass == 0 ? 0.04 : 0.05); if isAbortActive() { break }
-        pass += 1
-        (nodes, map, _) = collectAxTree(pid: pid, windowTitle: windowTitle, query: nil, maxDepth: 6, maxNodes: maxNodes, interactiveOnly: true, includeActions: false)
-        if pass == 1 && nodes.isEmpty { stable = true; break }
-        let sig = nodes.map { n in ["role", "title", "description", "value", "enabled", "focused", "cx", "cy"].map { k in n[k].map { "\($0)" } ?? "" }.joined(separator: "\u{1}") }.joined(separator: "\u{2}")
-        stable = sig == last; last = sig
-    } while !stable && CFAbsoluteTimeGetCurrent() - t0 < 0.6
-    ctx.axStore.replaceSnapshot(map, pid: pid, windowTitle: windowTitle)
-    let compactLines = formatAxLines(nodes)
-    var sText: [String]? = nil
-    if isChromiumOrElectron(pid: pid) || nodes.filter({ $0["title"] != nil || $0["description"] != nil || $0["value"] != nil }).count < 8, let w = resolveWindowRecord(appName: nil, windowId: nil, pid: pid), let r = captureAndOcrTarget(["window_id": w.windowId, "max_width": 1440], preferWarm: true) { sText = screenTextLines(r.hits) }
-    let obsKey = "\(pid):\(windowTitle ?? "")"
-    var out: [String: Any] = ["pid": Int(pid), "count": nodes.count, "settled": stable]
-    if useDiff {
-        let d = ctx.axStore.diffAndUpdateObservation(key: obsKey, lines: compactLines, screenText: sText)
-        if d.isDiff {
-            out["diff"] = true; out["addedLines"] = d.addedLines; out["removedLines"] = d.removedLines; out["unchangedLines"] = d.unchangedLines
-            if let at = d.addedText, let rt = d.removedText { out["addedText"] = at; out["removedText"] = rt; out["unchangedText"] = d.unchangedText }
-        } else {
-            out["lines"] = compactLines
-            if let st = sText { out["screenText"] = st }
-        }
-    } else {
-        ctx.axStore.seedObservation(key: obsKey, lines: compactLines, screenText: sText)
-        out["lines"] = compactLines
-        if let st = sText { out["screenText"] = st }
+func observeAfter(_ args: Dict, ctx: ClientContext) -> Dict? {
+  let mode = readConfigCached(for: ctx).execMode
+  guard mode != "guide", mode != "dry_run", !isAbortActive() else { return nil }
+  let t = ctx.axStore.target, explicit = resolveRunningPid(appName: args.s("app"), explicitPid: args.i32("pid"))?.pid
+  guard let pid = explicit ?? (t.pid > 0 ? t.pid : nil) else { return nil }
+  let wt = args.s("window_title") ?? (pid == t.pid ? t.windowTitle : nil), maxN = args.clamp("observe_max_nodes", 1, 200, 60), useDiff = args.bool("observe_diff", true), t0 = nowT()
+  var last = "", nodes: [Dict] = [], map: [String: AXUIElement] = [:], stable = false, pass = 0
+  repeat {
+    pause(pass == 0 ? 0.04 : 0.05)
+    if isAbortActive() { break }
+    pass += 1
+    (nodes, map, _) = collectAxTree(pid: pid, windowTitle: wt, query: nil, maxDepth: 6, maxNodes: maxN, interactiveOnly: true, includeActions: false)
+    if pass == 1 && nodes.isEmpty { stable = true; break }
+    let sig = nodes.map { n in ["role", "title", "description", "value", "enabled", "focused", "cx", "cy"].map { n[$0].map { "\($0)" } ?? "" }.joined(separator: "\u{1}") }.joined(separator: "\u{2}")
+    (stable, last) = (sig == last, sig)
+  } while !stable && nowT() - t0 < 0.6
+  ctx.axStore.replaceSnapshot(map, pid: pid, windowTitle: wt)
+  let lines = formatAxLines(nodes), lowAx = matchAppHints(pid: pid, appName: nil, hints: _electronHints, includeCustom: false) || nodes.filter({ $0["title"] != nil || $0["description"] != nil || $0["value"] != nil }).count < 8
+  let sText: [String]? = lowAx ? resolveWindowRecord(appName: nil, windowId: nil, pid: pid).flatMap { captureAndOcrTarget(["window_id": $0.windowId, "max_width": 1440], preferWarm: true) }.map { screenTextLines($0.hits) } : nil
+  let obsKey = "\(pid):\(wt ?? "")"
+  if useDiff {
+    let d = ctx.axStore.diffAndUpdate(key: obsKey, lines: lines, screenText: sText)
+    if d.isDiff {
+      return dict(["pid": Int(pid), "count": nodes.count, "settled": stable, "diff": true, "addedLines": d.addL, "removedLines": d.remL, "unchangedLines": d.uncL, "addedText": d.addT, "removedText": d.remT, "unchangedText": d.addT != nil ? d.uncT : nil, "elapsedMs": msSince(t0)])
     }
-    out["elapsedMs"] = msSince(t0); return out
+  } else { ctx.axStore.seedObservation(key: obsKey, lines: lines, screenText: sText) }
+  return dict(["pid": Int(pid), "count": nodes.count, "settled": stable, "lines": lines, "screenText": sText, "elapsedMs": msSince(t0)])
 }
-private func observeAfter(_ args: [String: Any], ctx: ClientContext) -> [String: Any]? {
-    let mode = readExecMode(ctx); guard mode != "guide", mode != "dry_run", !isAbortActive() else { return nil }
-    let t = ctx.axStore.target, explicit = resolveRunningPid(appName: args["app"] as? String, explicitPid: args.i32("pid"))?.pid
-    guard let pid = explicit ?? (t.pid > 0 ? t.pid : nil) else { return nil }
-    return observeTree(pid: pid, windowTitle: (args["window_title"] as? String) ?? (pid == t.pid ? t.windowTitle : nil), maxNodes: min(200, max(1, args.int("observe_max_nodes") ?? 60)), ctx: ctx, useDiff: args.bool("observe_diff", true))
+func pollUntil(timeoutMs: Int, pollMs: Int, checkAbort: Bool = true, _ probe: () -> ToolRes?) -> ToolRes? {
+  let t0 = nowT()
+  while true {
+    if checkAbort && isAbortActive() { return abortResult() }
+    if let hit = probe() { return hit }
+    if (nowT() - t0) >= Double(timeoutMs) / 1000 { return nil }
+    pause(Double(pollMs) / 1000)
+  }
 }
-private func runOpenAppStep(_ args: [String: Any], ctx: ClientContext) -> ToolRes {
-    if isAbortActive() { return abortResult() }
-    guard let app = args.str("app"), !app.isEmpty else { return (false, [:], "Missing required parameter: app") }
-    let target = args.str("url") ?? args.str("path"), waitMs = min(8000, max(0, args.int("wait_ms") ?? 1200)), t0 = CFAbsoluteTimeGetCurrent()
-    let mode = readExecMode(ctx)
-    if mode == "guide" || mode == "dry_run" { return previewBlocked(mode: mode, action: "open_app", title: "", extra: ["app": app], rect: nil, ctx: ctx) }
-    let needsFg = (mode != "background")
-    let existingPid = resolveRunningPid(appName: app, explicitPid: nil)?.pid
-    if let blocked = gCoordinator.waitForNoConflictingLease(clientId: ctx.clientId, needsForeground: needsFg, pids: existingPid.map { [$0] } ?? [], windowId: nil, waitMs: ctx.lockTimeoutMs) { return blocked }
-    var fgToken: String? = nil
-    if needsFg {
-        let fgRes = gCoordinator.acquireForeground(clientId: ctx.clientId, ctx: ctx, restoreApp: false, restoreCursor: false, waitMs: ctx.lockTimeoutMs)
-        if let err = fgRes.error { return err }
-        fgToken = fgRes.token
-    }
-    defer { if let tok = fgToken { gCoordinator.releaseForeground(clientId: ctx.clientId, token: tok, restoreOnEmpty: false) } }
-    let pidRes = gCoordinator.acquirePidLocks(clientId: ctx.clientId, pids: existingPid.map { [$0] } ?? [], waitMs: ctx.lockTimeoutMs)
-    if let err = pidRes.error { return err }
-    defer { gCoordinator.releasePidLocks(clientId: ctx.clientId, pids: pidRes.acquired) }
-    gCoordinator.beginMutatingOp(clientId: ctx.clientId); defer { gCoordinator.endMutatingOp(clientId: ctx.clientId) }
-
-    var oArgs = (mode == "background" ? ["-g"] : []) + ["-a", app]; if let t = target, !t.isEmpty { oArgs.append(t) }
-    let p = Process(); p.executableURL = URL(fileURLWithPath: "/usr/bin/open"); p.arguments = oArgs; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-    do { try p.run(); p.waitUntilExit() } catch { return (false, ["ok": false, "app": app], "Failed to run /usr/bin/open: \(error.localizedDescription)") }
-    guard p.terminationStatus == 0 else { return (false, ["ok": false, "app": app, "exitCode": Int(p.terminationStatus)], "open -a '\(app)' exited with status \(p.terminationStatus)") }
+func runOpenAppStep(_ args: Dict, ctx: ClientContext, scope: CoordScope = CoordScope()) -> ToolRes {
+  if isAbortActive() { return abortResult() }
+  guard let app = args.str("app"), !app.isEmpty else { return errRes("Missing app") }
+  let target = args.str("url") ?? args.str("path"), waitMs = args.clamp("wait_ms", 0, 8000, 1200), t0 = nowT(), mode = readConfigCached(for: ctx).execMode
+  if mode == "guide" || mode == "dry_run" { return previewBlocked(mode: mode, action: "open_app", title: "", extra: ["app": app], rect: nil, ctx: ctx) }
+  let needsFg = (mode != "background"), existingPid = resolveRunningPid(appName: app, explicitPid: nil)?.pid
+  return withCoordination(ctx: ctx, scope: scope, pids: existingPid.map { [$0] } ?? [], fg: needsFg, restoreApp: false, restoreCursor: false) { _ in
+    let oArgs = (mode == "background" ? ["-g"] : []) + ["-a", app] + (target.flatMap { $0.isEmpty ? nil : ["--", $0] } ?? [])
+    guard let status = runProcess("/usr/bin/open", oArgs) else { return errRes("Failed to run /usr/bin/open", ["app": app]) }
+    guard status == 0 else { return errRes("open -a '\(app)' exited \(status)", ["app": app, "exitCode": Int(status)]) }
     if needsFg { gCoordinator.recordAgentInput() }
     invalidateWindowListCache()
-    var win: WindowRecord? = resolveWindowRecord(appName: app, windowId: nil, pid: nil)
-    if waitMs > 0 {
-        let dl = t0 + Double(waitMs) / 1000
-        while win == nil && CFAbsoluteTimeGetCurrent() < dl {
-            if isAbortActive() { return abortResult() }
-            Thread.sleep(forTimeInterval: 0.06); invalidateWindowListCache(); win = resolveWindowRecord(appName: app, windowId: nil, pid: nil)
-        }
-    }
-    var info: [String: Any] = ["ok": true, "app": win?.app ?? app, "waitedMs": msSince(t0)]
-    if let w = win { info["windowId"] = w.windowId; info["pid"] = Int(w.pid); info["windowTitle"] = w.title; info["bounds"] = w.boundsDict }
-    emitHudEvent(["event": "action", "action": "app", "title": "🪟 唤起应用", "detail": win?.app ?? app, "status": "active", "quiet": true], ctx: ctx, ensureRunning: true)
-    return (true, info, nil)
+    var win = resolveWindowRecord(appName: app, windowId: nil, pid: nil)
+    if waitMs > 0 && win == nil, let ab = pollUntil(timeoutMs: waitMs, pollMs: 60, { invalidateWindowListCache(); win = resolveWindowRecord(appName: app, windowId: nil, pid: nil); return win != nil ? okRes([:]) : nil }), !ab.ok { return ab }
+    hudAct("app", "🪟 唤起应用", win?.app ?? app, ctx: ctx)
+    return okRes(["app": win?.app ?? app, "waitedMs": msSince(t0), "windowId": win?.windowId, "pid": win.map { Int($0.pid) }, "windowTitle": win?.title, "bounds": win?.boundsDict])
+  }
 }
-private func runWaitForElementStep(_ args: [String: Any], ctx: ClientContext) -> ToolRes {
-    if isAbortActive() { return abortResult() }
-    guard let q = args.str("query"), !q.isEmpty else { return (false, [:], "Missing required parameter: query") }
-    guard let pi = resolveRunningPid(appName: args["app"] as? String, explicitPid: args.i32("pid")) else { return (false, [:], "Target app/pid not running") }
-    let wt = args["window_title"] as? String, rf = args.str("role"), toMs = min(10000, max(100, args.int("timeout_ms") ?? 3000)), poMs = min(500, max(40, args.int("poll_ms") ?? 80))
-    let t0 = CFAbsoluteTimeGetCurrent()
-    while true {
-        if isAbortActive() { return abortResult() }
-        let (nodes, map, _) = collectAxTree(pid: pi.pid, windowTitle: wt, query: q, maxDepth: 6, maxNodes: (rf ?? "").isEmpty ? 1 : 30, interactiveOnly: false, includeActions: false)
-        let match = (rf != nil && !rf!.isEmpty) ? nodes.first(where: { ($0["role"] as? String) == rf }) : nodes.first
-        if let m = match, let ref = m["ref"] as? String {
-            ctx.axStore.replaceSnapshot(map, pid: pi.pid, windowTitle: wt)
-            var info: [String: Any] = ["ok": true, "found": true, "ref": ref, "pid": Int(pi.pid), "app": pi.app, "role": m["role"] as? String ?? "", "waitedMs": msSince(t0)]
-            if let t = m["title"] { info["title"] = t }; if let cx = m["cx"] { info["cx"] = cx }; if let cy = m["cy"] { info["cy"] = cy }; if let fr = m["frame"] { info["frame"] = fr }
-            return (true, info, nil)
-        }
-        if (CFAbsoluteTimeGetCurrent() - t0) >= Double(toMs) / 1000 { break }
-        Thread.sleep(forTimeInterval: Double(poMs) / 1000)
-    }
-    return (false, ["ok": false, "found": false, "timedOut": true, "query": q, "waitedMs": msSince(t0)], "Element '\(q)' not found within \(toMs)ms")
+func runWaitForElementStep(_ args: Dict, ctx: ClientContext) -> ToolRes {
+  guard let q = args.str("query"), !q.isEmpty else { return errRes("Missing query") }
+  guard let pi = resolveRunningPid(appName: args.s("app"), explicitPid: args.i32("pid")) else { return errRes("Target app/pid not running") }
+  let wt = args.s("window_title"), rf = args.str("role"), toMs = args.clamp("timeout_ms", 100, 10000, 3000), poMs = args.clamp("poll_ms", 40, 500, 80), t0 = nowT()
+  return pollUntil(timeoutMs: toMs, pollMs: poMs) {
+    guard let h = findAxMatch(pid: pi.pid, windowTitle: wt, query: q, role: rf, maxNodes: 30) else { return nil }
+    ctx.axStore.replaceSnapshot(h.map, pid: pi.pid, windowTitle: wt)
+    return okRes(["found": true, "ref": h.ref, "pid": Int(pi.pid), "app": pi.app, "role": h.node.s("role") ?? "", "waitedMs": msSince(t0), "title": h.node["title"], "cx": h.node["cx"], "cy": h.node["cy"], "frame": h.node["frame"]])
+  } ?? errRes("Element '\(q)' not found within \(toMs)ms", ["found": false, "timedOut": true, "query": q, "waitedMs": msSince(t0)])
 }
-private func captureAndOcrTarget(_ args: [String: Any], preferWarm: Bool = false, queryHint: String? = nil) -> (hits: [OcrHit], winRec: WindowRecord?, tWid: Int?, disp: Int, ocrMs: Int, backend: String, blank: Bool)? {
-    let exWid = args.int("window_id"), appN = args.str("app"), disp = args.int("display") ?? 1, reg = args["region"] as? [String: Any]
-    var winRec: WindowRecord? = nil, tWid = exWid
-    if exWid != nil || !(appN ?? "").isEmpty {
-        winRec = resolveWindowRecord(appName: appN, windowId: exWid, pid: nil); tWid = exWid ?? winRec?.windowId
-        if tWid == nil { return nil }
+func captureAndOcrTarget(_ args: Dict, preferWarm: Bool = false, queryHint: String? = nil) -> (hits: [OcrHit], target: CapTarget, ocrMs: Int, backend: String, blank: Bool, dhash: UInt64)? {
+  let rt = resolveTarget(args); guard !rt.missingWin else { return nil }
+  let t = rt.target, ocrMw = args.int("max_width") ?? 1600
+  guard let raw = captureRawCGImage(t, format: "jpeg", scale: 1.0, maxW: t.reg == nil ? ocrMw : nil, allowStatic: preferWarm, preferWarm: preferWarm) else { return nil }
+  let crop = cropResizeAndSom(raw.image, lw: raw.lw, lh: raw.lh, region: t.reg, maxW: ocrMw), hb = computeDHashAndBlank(crop.image), exactHash = hb.blank ? nil : contentHashImage(crop.image)
+  let ox = Double(t.origin.x) + Double(crop.regOrigin?["x"] ?? 0), oy = Double(t.origin.y) + Double(crop.regOrigin?["y"] ?? 0), tOcr = nowT(), maxItems = args.int("ocr_max") ?? 200
+  var hits: [OcrHit] = []
+  if !hb.blank {
+    let asciiHint = queryHint.map { !$0.isEmpty && $0.utf8.allSatisfy { $0 < 128 } } ?? false
+    let appFast = (queryHint == nil) && (args["ocr_fast"] == nil) && matchAppHints(pid: t.rec?.pid, appName: t.rec?.app ?? args.str("app"), hints: _asciiFastOcrHints, includeCustom: true, fallbackFront: true)
+    let tryFast = args.bool("ocr_fast") || asciiHint || appFast
+    hits = runVisionOcr(crop.image, lw: crop.lw, lh: crop.lh, ox: ox, oy: oy, fast: tryFast, maxItems: maxItems, preHash: exactHash)
+    if tryFast, !args.bool("ocr_fast"), let qh = queryHint, matchOcrHit(hits, query: qh, exact: args.bool("exact") || !preferWarm) == nil {
+      hits = runVisionOcr(crop.image, lw: crop.lw, lh: crop.lh, ox: ox, oy: oy, fast: false, maxItems: maxItems, preHash: exactHash)
     }
-    let ocrMw = args.int("max_width") ?? 1600
-    guard let raw = captureRawCGImage(windowId: tWid, winRec: winRec, displayIndex: disp, format: "jpeg", scale: 1.0, maxWidth: reg == nil ? ocrMw : nil, allowStatic: preferWarm, preferWarm: preferWarm) else { return nil }
-    let crop = cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: reg, maxWidth: ocrMw)
-    let hb = computeDHashAndBlank(crop.image)
-    let baseOrigin = winRec?.bounds.origin ?? displayInfoForIndex(disp)?.bounds.origin ?? .zero
-    let ox = Double(baseOrigin.x) + Double(crop.regionOrigin?["x"] ?? 0)
-    let oy = Double(baseOrigin.y) + Double(crop.regionOrigin?["y"] ?? 0)
-    let tOcr = CFAbsoluteTimeGetCurrent(), maxItems = args.int("ocr_max") ?? 200
-    var hits: [OcrHit] = []
-    if !hb.blank {
-        let asciiHint = queryHint.map { !$0.isEmpty && $0.utf8.allSatisfy { $0 < 128 } } ?? false
-        let appFast = (queryHint == nil) && (args["ocr_fast"] == nil) && prefersFastAsciiOcr(pid: winRec?.pid, appName: winRec?.app ?? appN)
-        let wantFast = args.bool("ocr_fast") || asciiHint || appFast
-        if wantFast {
-            hits = runVisionOcr(crop.image, logicalW: crop.lw, logicalH: crop.lh, originX: ox, originY: oy, fast: true, maxItems: maxItems)
-            if !args.bool("ocr_fast"), let qh = queryHint, matchOcrHit(hits, query: qh, exact: args.bool("exact") || !preferWarm) == nil {
-                hits = runVisionOcr(crop.image, logicalW: crop.lw, logicalH: crop.lh, originX: ox, originY: oy, fast: false, maxItems: maxItems)
-            }
-        } else {
-            hits = runVisionOcr(crop.image, logicalW: crop.lw, logicalH: crop.lh, originX: ox, originY: oy, fast: false, maxItems: maxItems)
-        }
-    }
-    return (hits, winRec, tWid, disp, msSince(tOcr), raw.backend, hb.blank)
+  }
+  return (hits, t, msSince(tOcr), raw.backend, hb.blank, hb.hash)
 }
-private func runWaitForTextStep(_ args: [String: Any]) -> ToolRes {
-    if isAbortActive() { return abortResult() }
-    guard let q = args.str("query"), !q.isEmpty else { return (false, [:], "Missing required parameter: query") }
-    let exact = args.bool("exact"), occ = args.int("occurrence") ?? 0, toMs = min(10000, max(100, args.int("timeout_ms") ?? 3000)), poMs = min(800, max(80, args.int("poll_ms") ?? 150))
-    let t0 = CFAbsoluteTimeGetCurrent()
-    while true {
-        if isAbortActive() { return abortResult() }
-        if let res = captureAndOcrTarget(args, preferWarm: true, queryHint: q), let hit = matchOcrHit(res.hits, query: q, exact: exact, occurrence: occ) {
-            return (true, ["ok": true, "found": true, "text": hit.text, "cx": hit.cx, "cy": hit.cy, "frame": hit.frame, "confidence": hit.confidence, "ocrMs": res.ocrMs, "waitedMs": msSince(t0)], nil)
-        }
-        if (CFAbsoluteTimeGetCurrent() - t0) >= Double(toMs) / 1000 { break }
-        Thread.sleep(forTimeInterval: Double(poMs) / 1000)
-    }
-    return (false, ["ok": false, "found": false, "timedOut": true, "query": q, "waitedMs": msSince(t0)], "Text '\(q)' not found on screen within \(toMs)ms")
+func clickScreenPoint(_ args: Dict, x: Int, y: Int, action: String, target: CapTarget, ctx: ClientContext, scope: CoordScope) -> ToolRes {
+  let safeAct = (action == "double_click" || action == "right_click") ? action : "click"
+  let pid: Any? = args["pid"] ?? target.rec.map { Int($0.pid) } ?? (args["app"] == nil ? frontApp.map { Int($0.processIdentifier) } : nil)
+  return performBgInput(dict(["action": safeAct, "x": Double(x), "y": Double(y), "coord_space": "screen", "app": args["app"], "pid": pid, "window_id": target.wid, "fallback_foreground": args["fallback_foreground"]]), ctx: ctx, scope: scope)
 }
-private func runClickTextStep(_ args: [String: Any], ctx: ClientContext) -> ToolRes {
-    if isAbortActive() { return abortResult() }
-    guard let q = args.str("query"), !q.isEmpty else { return (false, [:], "Missing required parameter: query") }
-    guard let res = captureAndOcrTarget(args, preferWarm: false, queryHint: q) else { return (false, [:], "Unable to capture target for click_text") }
-    if res.blank { return (false, ["ok": false, "blankFrame": true], "Captured frame is blank/occluded; bring window forward via open_app or capture display instead") }
-    guard let hit = matchOcrHit(res.hits, query: q, exact: args.bool("exact"), occurrence: args.int("occurrence") ?? 0) else {
-        return (false, ["ok": false, "query": q, "ocrCount": res.hits.count, "ocrMs": res.ocrMs], "Text '\(q)' not found via Vision OCR (scanned \(res.hits.count) text boxes)")
-    }
-    let act = args.low("action", "click"); let safeAct = (act == "double_click" || act == "right_click") ? act : "click"
-    let hay = hit.text.lowercased()
-    if isDestructiveText(hay), let blocked = runConfirmGate(label: hit.text, detail: "OCR \(safeAct)", action: safeAct, frame: hit.frame, allowLlmConfirm: false, ctx: ctx) { return blocked }
-    var bgArgs: [String: Any] = ["action": safeAct, "x": Double(hit.cx), "y": Double(hit.cy), "coord_space": "screen"]
-    if let app = args["app"] { bgArgs["app"] = app }; if let pid = args["pid"] { bgArgs["pid"] = pid } else if let w = res.winRec { bgArgs["pid"] = Int(w.pid) }
-    if let wid = res.tWid { bgArgs["window_id"] = wid }; if args["fallback_foreground"] != nil { bgArgs["fallback_foreground"] = args["fallback_foreground"] }
-    if bgArgs["pid"] == nil && bgArgs["app"] == nil, let fm = NSWorkspace.shared.frontmostApplication { bgArgs["pid"] = Int(fm.processIdentifier) }
-    let r = performBgInput(bgArgs, ctx: ctx)
-    var info = r.info; info["matchedText"] = hit.text; info["cx"] = hit.cx; info["cy"] = hit.cy; info["frame"] = hit.frame; info["ocrMs"] = res.ocrMs
-    return (r.ok, info, r.error)
+func clickOcrHit(_ hit: OcrHit, args: Dict, detail: String, target: CapTarget, ctx: ClientContext, scope: CoordScope) -> ToolRes {
+  let act = args.low("action", "click"), safeAct = (act == "double_click" || act == "right_click") ? act : "click"
+  if isDestructiveText(hit.text), let b = runConfirmGate(label: hit.text, detail: detail, action: safeAct, frame: hit.frame, allowLlmConfirm: false, ctx: ctx) { return b }
+  return clickScreenPoint(args, x: hit.cx, y: hit.cy, action: safeAct, target: target, ctx: ctx, scope: scope)
+}
+func runWaitForTextStep(_ args: Dict) -> ToolRes {
+  guard let q = args.str("query"), !q.isEmpty else { return errRes("Missing query") }
+  let exact = args.bool("exact"), occ = args.int("occurrence") ?? 0, toMs = args.clamp("timeout_ms", 100, 10000, 3000), poMs = args.clamp("poll_ms", 80, 800, 150), t0 = nowT()
+  return pollUntil(timeoutMs: toMs, pollMs: poMs) {
+    guard let r = captureAndOcrTarget(args, preferWarm: true, queryHint: q), let hit = matchOcrHit(r.hits, query: q, exact: exact, occurrence: occ) else { return nil }
+    return okRes(["found": true, "text": hit.text, "cx": hit.cx, "cy": hit.cy, "frame": hit.frame, "confidence": hit.confidence, "ocrMs": r.ocrMs, "waitedMs": msSince(t0)])
+  } ?? errRes("Text '\(q)' not found within \(toMs)ms", ["found": false, "timedOut": true, "query": q, "waitedMs": msSince(t0)])
+}
+func runClickTextStep(_ args: Dict, ctx: ClientContext, scope: CoordScope = CoordScope()) -> ToolRes {
+  if isAbortActive() { return abortResult() }
+  guard let q = args.str("query"), !q.isEmpty else { return errRes("Missing query") }
+  guard let res = captureAndOcrTarget(args, preferWarm: false, queryHint: q) else { return errRes("Unable to capture target") }
+  if res.blank { return errRes("Captured frame is blank/occluded", ["blankFrame": true]) }
+  guard let hit = matchOcrHit(res.hits, query: q, exact: args.bool("exact"), occurrence: args.int("occurrence") ?? 0) else {
+    return errRes("Text '\(q)' not found via OCR (\(res.hits.count) boxes)", ["query": q, "ocrCount": res.hits.count, "ocrMs": res.ocrMs])
+  }
+  let act = args.low("action", "click"), r = clickOcrHit(hit, args: args, detail: "OCR \((act == "double_click" || act == "right_click") ? act : "click")", target: res.target, ctx: ctx, scope: scope)
+  return (r.ok, merge(r.info, ["matchedText": hit.text, "cx": hit.cx, "cy": hit.cy, "frame": hit.frame, "ocrMs": res.ocrMs]), r.error)
 }
 
-// MARK: - Local Grayscale NCC Template Matching, Mini-DSL Steps & Parameterized Recipes
-private func renderGrayPixels(_ img: CGImage, width: Int, height: Int) -> [UInt8]? {
-    guard width > 0, height > 0 else { return nil }
-    var buf = [UInt8](repeating: 0, count: width * height)
-    let ok = buf.withUnsafeMutableBytes { ptr -> Bool in
-        guard let base = ptr.baseAddress, let ctx = CGContext(data: base, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width, space: gGraySpace, bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
-        ctx.interpolationQuality = .medium; ctx.draw(img, in: CGRect(x: 0, y: 0, width: width, height: height)); return true
-    }
-    return ok ? buf : nil
+func renderGrayPixels(_ img: CGImage, width: Int, height: Int, interp: CGInterpolationQuality = .medium) -> [UInt8]? {
+  guard width > 0, height > 0 else { return nil }
+  var buf = [UInt8](repeating: 0, count: width * height)
+  let ok = buf.withUnsafeMutableBytes { ptr -> Bool in
+    guard let base = ptr.baseAddress, let ctx = CGContext(data: base, width: width, height: height, bitsPerComponent: 8, bytesPerRow: width, space: gGraySpace, bitmapInfo: CGImageAlphaInfo.none.rawValue) else { return false }
+    ctx.interpolationQuality = interp; ctx.draw(img, in: CGRect(x: 0, y: 0, width: width, height: height)); return true
+  }
+  return ok ? buf : nil
 }
-private func matchTemplateGray(haystack h: [UInt8], hw: Int, hh: Int, needle n: [UInt8], nw: Int, nh: Int, minScore: Double = 0.85) -> (score: Double, x: Int, y: Int)? {
-    guard nw >= 4, nh >= 4, hw >= nw, hh >= nh, h.count >= hw * hh, n.count >= nw * nh else { return nil }
-    struct NeedleStats { let cnt: Double, nMean: Double, nVar: Double }
-    func precomputeNeedle(_ step: Int) -> NeedleStats {
-        var s = 0, sq = 0, c = 0, ty = 0
-        while ty < nh {
-            let nRow = ty * nw; var tx = 0
-            while tx < nw {
-                let nv = Int(n[nRow + tx])
-                s += nv; sq += nv * nv; c += 1
-                tx += step
-            }
-            ty += step
+func matchTemplateGray(haystack h: [UInt8], hw: Int, hh: Int, needle n: [UInt8], nw: Int, nh: Int, minScore: Double = 0.85) -> (score: Double, x: Int, y: Int)? {
+  guard nw >= 4, nh >= 4, hw >= nw, hh >= nh, h.count >= hw * hh, n.count >= nw * nh else { return nil }
+  func precomputeNeedle() -> (cnt: Double, mean: Double, nVar: Double, uni: Bool, mx: Int, my: Int, cq: [Double], nq: [Double], qE: Double, remV: Double, r2V: Double) {
+    let cnt = Double(nw * nh), mx = nw / 2, my = nh / 2
+    var s: Int64 = 0, sq: Int64 = 0, qs: [Int64] = [0, 0, 0, 0]
+    for ty in 0..<nh { for tx in 0..<nw { let v = Int64(n[ty * nw + tx]); (s, sq) = (s + v, sq + v * v); qs[(ty < my ? 0 : 2) + (tx < mx ? 0 : 1)] += v } }
+    let mean = Double(s) / cnt, nVar = max(0.0, Double(sq) - Double(s) * mean)
+    let cq = [Double(mx * my), Double((nw - mx) * my), Double(mx * (nh - my)), Double((nw - mx) * (nh - my))]
+    let nq = (0..<4).map { Double(qs[$0]) - cq[$0] * mean }, qE = (0..<4).reduce(0.0) { $0 + nq[$1] * nq[$1] / cq[$1] }
+    var p2V = 0.0
+    for ty in 0..<min(2, nh) { for tx in 0..<nw { let d = Double(n[ty * nw + tx]) - mean; p2V += d * d } }
+    return (cnt, mean, nVar, nVar < 1.0, mx, my, cq, nq, qE, max(0.0, nVar - qE), max(0.0, nVar - p2V))
+  }
+  let st = precomputeNeedle(), stride = hw + 1
+  var sat = [Int64](repeating: 0, count: stride * (hh + 1)), satSq = [Int64](repeating: 0, count: stride * (hh + 1))
+  h.withUnsafeBufferPointer { hp in
+    for y in 0..<hh {
+      var rs: Int64 = 0, rsq: Int64 = 0
+      let hr = y * hw, up = y * stride, dst = (y + 1) * stride
+      for x in 0..<hw { let v = Int64(hp[hr + x]); (rs, rsq) = (rs + v, rsq + v * v); (sat[dst + x + 1], satSq[dst + x + 1]) = (sat[up + x + 1] + rs, satSq[up + x + 1] + rsq) }
+    }
+  }
+  var best: (score: Double, x: Int, y: Int)? = nil, thresh = minScore
+  h.withUnsafeBufferPointer { hp in n.withUnsafeBufferPointer { np in sat.withUnsafeBufferPointer { sp in satSq.withUnsafeBufferPointer { sqp in
+    @inline(__always) func box(_ t: UnsafeBufferPointer<Int64>, _ x0: Int, _ y0: Int, _ x1: Int, _ y1: Int) -> Int64 { t[y1 * stride + x1] - t[y0 * stride + x1] - t[y1 * stride + x0] + t[y0 * stride + x0] }
+    func evalSad(_ ox: Int, _ oy: Int) -> Double {
+      var sad = 0
+      for ty in 0..<nh { for tx in 0..<nw { sad += abs(Int(hp[(oy + ty) * hw + ox + tx]) - Int(np[ty * nw + tx])) } }
+      return max(0.0, 1.0 - (Double(sad) / st.cnt) / 255.0)
+    }
+    func consider(_ sc: Double, _ ox: Int, _ oy: Int) { if sc >= thresh && (best == nil || sc > best!.score) { (best, thresh) = ((sc, ox, oy), max(thresh, sc)) } }
+    for oy in 0...(hh - nh) {
+      for ox in 0...(hw - nw) {
+        let hSum = box(sp, ox, oy, ox + nw, oy + nh), hSq = box(sqp, ox, oy, ox + nw, oy + nh), hm = Double(hSum) / st.cnt, hvVar = Double(hSq) - Double(hSum) * hm
+        if st.uni { if 1.0 - abs(hm - st.mean) / 255.0 + 1e-9 >= thresh { consider(evalSad(ox, oy), ox, oy) }; continue }
+        if hvVar < 1.0 { if 0.5 >= thresh { consider(evalSad(ox, oy) * 0.5, ox, oy) }; continue }
+        let denom = sqrt(st.nVar * hvVar)
+        if st.qE > 0 {
+          let mx = ox + st.mx, my = oy + st.my
+          let hs = [box(sp, ox, oy, mx, my), box(sp, mx, oy, ox + nw, my), box(sp, ox, my, mx, oy + nh), box(sp, mx, my, ox + nw, oy + nh)]
+          var qDot = 0.0, hQE = 0.0
+          for q in 0..<4 { let d = Double(hs[q]) - st.cq[q] * hm; qDot += d * st.nq[q] / st.cq[q]; hQE += d * d / st.cq[q] }
+          if (qDot + sqrt(max(0.0, hvVar - hQE) * st.remV)) / denom + 1e-9 < thresh { continue }
         }
-        let cd = Double(c), sd = Double(s), m = cd > 0 ? sd / cd : 0.0
-        return NeedleStats(cnt: cd, nMean: m, nVar: Double(sq) - sd * m)
-    }
-    let coarseStep = (nw >= 12 && nh >= 12) ? 2 : 1, scanStep = (hw >= 80 && hh >= 80) ? 2 : 1
-    let fineStats = precomputeNeedle(1)
-    let coarseStats = (coarseStep == 1) ? fineStats : precomputeNeedle(coarseStep)
-    let nUniform = fineStats.nVar < 1.0
-    var best: (score: Double, x: Int, y: Int)? = nil
-    h.withUnsafeBufferPointer { hp in
-        n.withUnsafeBufferPointer { np in
-            func evalSad(_ ox: Int, _ oy: Int, step: Int, cnt: Double) -> Double {
-                var sad = 0, ty = 0
-                while ty < nh {
-                    let hRow = (oy + ty) * hw + ox, nRow = ty * nw; var tx = 0
-                    while tx < nw {
-                        let d = Int(hp[hRow + tx]) - Int(np[nRow + tx])
-                        sad += d >= 0 ? d : -d
-                        tx += step
-                    }
-                    ty += step
-                }
-                return max(0.0, 1.0 - (Double(sad) / cnt) / 255.0)
-            }
-            func evalAt(_ ox: Int, _ oy: Int, step: Int, st: NeedleStats) -> Double {
-                if st.cnt <= 0 { return -1.0 }
-                if nUniform { return evalSad(ox, oy, step: step, cnt: st.cnt) }
-                if st.nVar < 1.0 { return evalSad(ox, oy, step: step, cnt: st.cnt) * 0.5 }
-                var hSum = 0, hSq = 0, dot = 0, ty = 0
-                while ty < nh {
-                    let hRow = (oy + ty) * hw + ox, nRow = ty * nw; var tx = 0
-                    while tx < nw {
-                        let hv = Int(hp[hRow + tx]), nv = Int(np[nRow + tx])
-                        hSum += hv; hSq += hv * hv; dot += hv * nv
-                        tx += step
-                    }
-                    ty += step
-                }
-                let hSumD = Double(hSum), hm = hSumD / st.cnt
-                let hvVar = Double(hSq) - hSumD * hm
-                if hvVar < 1.0 { return evalSad(ox, oy, step: step, cnt: st.cnt) * 0.5 }
-                return (Double(dot) - st.cnt * st.nMean * hm) / sqrt(st.nVar * hvVar)
-            }
-            var top: [(score: Double, x: Int, y: Int)] = []
-            let maxX = hw - nw, maxY = hh - nh, coarseMin = max(0.55, minScore - 0.18)
-            var oy = 0
-            while oy <= maxY {
-                var ox = 0
-                while ox <= maxX {
-                    let sc = evalAt(ox, oy, step: coarseStep, st: coarseStats)
-                    if sc >= coarseMin {
-                        if top.count < 5 { top.append((sc, ox, oy)); top.sort { $0.score > $1.score } }
-                        else if sc > top[top.count - 1].score { top[top.count - 1] = (sc, ox, oy); top.sort { $0.score > $1.score } }
-                    }
-                    ox += scanStep
-                }
-                oy += scanStep
-            }
-            var visited = Set<Int>()
-            for cand in top {
-                for dy in -scanStep...scanStep {
-                    let y = cand.y + dy; if y < 0 || y > maxY { continue }
-                    for dx in -scanStep...scanStep {
-                        let x = cand.x + dx; if x < 0 || x > maxX { continue }
-                        if !visited.insert(y * hw + x).inserted { continue }
-                        let sc = evalAt(x, y, step: 1, st: fineStats)
-                        if best == nil || sc > best!.score { best = (sc, x, y) }
-                    }
-                }
-            }
+        var dot: Int64 = 0, startRow = 0
+        if nh >= 6 {
+          var pDot = 0.0, pHV = 0.0
+          for ty in 0..<2 {
+            let hr = (oy + ty) * hw + ox, nr = ty * nw
+            for tx in 0..<nw { let hv = Int64(hp[hr + tx]), nv = Int64(np[nr + tx]), dh = Double(hv) - hm; (dot, pHV, pDot) = (dot + hv * nv, pHV + dh * dh, pDot + dh * (Double(nv) - st.mean)) }
+          }
+          if (pDot + sqrt(max(0.0, hvVar - pHV) * st.r2V)) / denom + 1e-9 < thresh { continue }
+          startRow = 2
         }
+        for ty in startRow..<nh { let hr = (oy + ty) * hw + ox, nr = ty * nw; for tx in 0..<nw { dot += Int64(hp[hr + tx]) * Int64(np[nr + tx]) } }
+        consider((Double(dot) - Double(hSum) * st.mean) / denom, ox, oy)
+      }
     }
-    guard let b = best, b.score >= minScore else { return nil }
-    return b
+  } } } }
+  return best
 }
-private func isValidSafeAssetName(_ name: String) -> Bool {
-    guard !name.isEmpty, name.count <= 64, !name.contains(".."), !name.contains("/"), !name.contains("\\") else { return false }
-    guard let first = name.unicodeScalars.first, CharacterSet.alphanumerics.contains(first) else { return false }
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
-    return name.unicodeScalars.allSatisfy { allowed.contains($0) }
+func isValidSafeAssetName(_ name: String) -> Bool {
+  guard !name.isEmpty, name.count <= 64, !name.contains(".."), !name.contains("/"), !name.contains("\\"), let first = name.unicodeScalars.first, CharacterSet.alphanumerics.contains(first) else { return false }
+  let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+  return name.unicodeScalars.allSatisfy { allowed.contains($0) }
 }
-private func configSubdir(_ ctx: ClientContext, _ sub: String) -> String {
-    let base = (ctx.configFile as NSString).deletingLastPathComponent
-    return "\(base)/\(sub)"
+func configSubdir(_ ctx: ClientContext, _ sub: String) -> String { "\((ctx.configFile as NSString).deletingLastPathComponent)/\(sub)" }
+let _allowedImgExts: Set<String> = ["png", "jpg", "jpeg", "tiff", "bmp", "webp"]
+func loadTemplateImage(_ rawSpec: String, ctx: ClientContext) -> (image: CGImage, path: String)? {
+  let spec = rawSpec.trimmed
+  guard !spec.isEmpty, !spec.contains(".."), !spec.hasPrefix("~") else { return nil }
+  let tplDir = configSubdir(ctx, "templates"), resTpl = URL(fileURLWithPath: tplDir).resolvingSymlinksInPath().path, pfx = resTpl.hasSuffix("/") ? resTpl : resTpl + "/"
+  let cand: String
+  if isValidSafeAssetName(spec) {
+    let ps = ["\(tplDir)/\(spec)", "\(tplDir)/\(spec).png", "\(tplDir)/\(spec).jpg"]
+    cand = ps.first(where: { fm.fileExists(atPath: $0) }) ?? ps[2]
+  } else if spec.hasPrefix("/") { cand = spec } else { return nil }
+  let canon = URL(fileURLWithPath: cand).resolvingSymlinksInPath().path
+  guard canon.hasPrefix(pfx), _allowedImgExts.contains((canon as NSString).pathExtension.lowercased()), fm.fileExists(atPath: canon),
+        let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: canon) as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
+  return (img, canon)
 }
-private func loadTemplateImage(_ rawSpec: String, ctx: ClientContext) -> (image: CGImage, path: String)? {
-    let spec = rawSpec.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !spec.isEmpty else { return nil }
-    let path: String
-    if spec.contains("/") || spec.hasPrefix("~") {
-        path = (spec as NSString).expandingTildeInPath
-    } else if isValidSafeAssetName(spec) {
-        let dir = configSubdir(ctx, "templates")
-        let p1 = "\(dir)/\(spec)", p2 = "\(dir)/\(spec).png", p3 = "\(dir)/\(spec).jpg"
-        path = FileManager.default.fileExists(atPath: p1) ? p1 : (FileManager.default.fileExists(atPath: p2) ? p2 : p3)
-    } else { return nil }
-    guard FileManager.default.fileExists(atPath: path), let src = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil), let img = CGImageSourceCreateImageAtIndex(src, 0, nil) else { return nil }
-    return (img, path)
+func runClickTemplateStep(_ args: Dict, ctx: ClientContext, scope: CoordScope = CoordScope()) -> ToolRes {
+  if isAbortActive() { return abortResult() }
+  let mode = readConfigCached(for: ctx).execMode
+  guard let spec = args.str("template"), !spec.isEmpty else { return errRes("Missing template") }
+  guard let tpl = loadTemplateImage(spec, ctx: ctx) else {
+    if mode == "dry_run" || mode == "guide" { return previewBlocked(mode: mode, action: "click_template", title: "🧪 预演 click_template：\(spec)", extra: ["template": spec], rect: nil, ctx: ctx) }
+    return errRes("Template not found: \(spec)", ["template": spec])
+  }
+  let rt = resolveTarget(args, usePid: true); if rt.missingWin { return errRes("No window found") }
+  let t = rt.target
+  guard let raw = captureRawCGImage(t, format: "jpeg", scale: 1.0, allowStatic: true, preferWarm: true) else { return errRes("Unable to capture target") }
+  let crop = cropResizeAndSom(raw.image, lw: raw.lw, lh: raw.lh, region: t.reg, maxW: nil), sc = max(1.0, args.dbl("template_scale") ?? 1.0), nw = max(4, ir(Double(tpl.image.width) / sc)), nh = max(4, ir(Double(tpl.image.height) / sc)), tM = nowT()
+  guard let hG = renderGrayPixels(crop.image, width: crop.lw, height: crop.lh), let nG = renderGrayPixels(tpl.image, width: nw, height: nh) else { return errRes("Grayscale rasterization failed") }
+  let minSc = args.clampD("min_score", 0.5, 0.99, 0.85)
+  guard let hit = matchTemplateGray(haystack: hG, hw: crop.lw, hh: crop.lh, needle: nG, nw: nw, nh: nh, minScore: minSc) else {
+    return errRes("Template '\(spec)' not found", ["matched": false, "template": spec, "matchMs": msSince(tM)])
+  }
+  let fx = ir(Double(t.origin.x) + Double(crop.regOrigin?["x"] ?? 0)) + hit.x, fy = ir(Double(t.origin.y) + Double(crop.regOrigin?["y"] ?? 0)) + hit.y
+  let cx = fx + nw / 2, cy = fy + nh / 2, r = clickScreenPoint(args, x: cx, y: cy, action: args.low("action", "click"), target: t, ctx: ctx, scope: scope)
+  return (r.ok, merge(r.info, ["matched": true, "template": spec, "score": round(hit.score * 1000) / 1000, "cx": cx, "cy": cy, "frame": ["x": fx, "y": fy, "w": nw, "h": nh], "matchMs": msSince(tM)]), r.error)
 }
-private func runClickTemplateStep(_ args: [String: Any], ctx: ClientContext) -> ToolRes {
+func runSmartClickStep(_ args: Dict, ctx: ClientContext, scope: CoordScope = CoordScope()) -> ToolRes {
+  if isAbortActive() { return abortResult() }
+  guard let q = args.str("query"), !q.isEmpty else { return errRes("Missing query") }
+  let act = args.low("action", "click"), tryAx = (act == "click" || act == "press" || act == "confirm") && (args["app"] != nil || args["pid"] != nil || args["window_id"] != nil)
+  if tryAx {
+    let pid: Any? = args["pid"] ?? args.int("window_id").flatMap { resolveWindowRecord(appName: nil, windowId: $0, pid: nil).map { Int($0.pid) } }
+    let axR = performAxAction(dict(["action": act == "confirm" ? "confirm" : "press", "query": q, "app": args["app"], "pid": pid, "window_title": args["window_title"], "role": args["role"]]), ctx: ctx, scope: scope)
+    if axR.ok || (axR.info["aborted"] as? Bool) == true || (axR.info["needsConfirmation"] as? Bool) == true || (axR.info["guided"] as? Bool) == true || (axR.info["dryRun"] as? Bool) == true {
+      return (axR.ok, merge(axR.info, ["strategy": "ax"]), axR.error)
+    }
+  }
+  let ocrR = runClickTextStep(args, ctx: ctx, scope: scope)
+  return (ocrR.ok, merge(ocrR.info, ["strategy": "ocr", "axFallback": tryAx ? true : nil]), ocrR.error)
+}
+func runScrollUntilStep(_ args: Dict, ctx: ClientContext, scope: CoordScope = CoordScope()) -> ToolRes {
+  if isAbortActive() { return abortResult() }
+  guard let q = args.str("query"), !q.isEmpty else { return errRes("Missing query") }
+  let mode = readConfigCached(for: ctx).execMode, maxS = args.clamp("max_scrolls", 1, 20, 8)
+  if mode == "guide" || mode == "dry_run" { return previewBlocked(mode: mode, action: "scroll_until", title: "🧪 预演 scroll_until：\(q)", extra: ["query": q, "maxScrolls": maxS], rect: nil, ctx: ctx) }
+  let delayMs = args.clamp("delay_ms", 40, 1000, 140), dir = args.low("direction", "down"), mag = abs(args.int("delta") ?? 5), wantClick = args.bool("click"), exact = args.bool("exact")
+  let dy = dir == "up" ? mag : (dir == "down" ? -mag : 0), dx = dir == "left" ? mag : (dir == "right" ? -mag : 0)
+  let pi = resolveRunningPid(appName: args.s("app"), explicitPid: args.i32("pid")), wt = args.s("window_title"), role = args.str("role"), t0 = nowT(), target = resolveTarget(args).target
+  var prevH: UInt64? = nil, streak = 0
+  for idx in 0...maxS {
     if isAbortActive() { return abortResult() }
-    let mode = readExecMode(ctx)
-    guard let tplSpec = args.str("template"), !tplSpec.isEmpty else { return (false, [:], "Missing required parameter: template") }
-    guard let tpl = loadTemplateImage(tplSpec, ctx: ctx) else {
-        if mode == "dry_run" || mode == "guide" { return previewBlocked(mode: mode, action: "click_template", title: "🧪 预演 click_template：\(tplSpec)", extra: ["template": tplSpec], rect: nil, ctx: ctx) }
-        return (false, ["ok": false, "template": tplSpec], "Template image not found or unreadable: \(tplSpec)")
+    if let p = pi, let h = findAxMatch(pid: p.pid, windowTitle: wt, query: q, role: role, maxNodes: 15) {
+      ctx.axStore.replaceSnapshot(h.map, pid: p.pid, windowTitle: wt)
+      let base = dict(["ok": true, "found": true, "strategy": "ax", "scrolls": idx, "ref": h.ref, "waitedMs": msSince(t0), "title": h.node["title"], "cx": h.node["cx"], "cy": h.node["cy"]])
+      guard wantClick else { return (true, base, nil) }
+      let cr = performAxAction(["ref": h.ref, "pid": Int(p.pid), "action": "press"], ctx: ctx, scope: scope)
+      return (cr.ok, merge(base, ["clicked": cr.ok, "clickError": cr.error]), cr.error)
     }
-    let exWid = args.int("window_id"), appN = args.str("app"), disp = args.int("display") ?? 1, reg = args["region"] as? [String: Any]
-    var winRec: WindowRecord? = nil, tWid = exWid
-    if exWid != nil || !(appN ?? "").isEmpty {
-        winRec = resolveWindowRecord(appName: appN, windowId: exWid, pid: args.i32("pid")); tWid = exWid ?? winRec?.windowId
-        if tWid == nil { return (false, ["ok": false], "No window found for template match") }
+    let ocr = captureAndOcrTarget(args, preferWarm: true, queryHint: q)
+    if let ocr = ocr, let hit = matchOcrHit(ocr.hits, query: q, exact: exact, occurrence: args.int("occurrence") ?? 0) {
+      let base: Dict = ["ok": true, "found": true, "strategy": "ocr", "scrolls": idx, "matchedText": hit.text, "cx": hit.cx, "cy": hit.cy, "frame": hit.frame, "waitedMs": msSince(t0)]
+      guard wantClick else { return (true, base, nil) }
+      let cr = clickOcrHit(hit, args: args, detail: "OCR scroll_until click", target: ocr.target, ctx: ctx, scope: scope)
+      return (cr.ok, merge(base, ["clicked": cr.ok, "clickError": cr.error, "needsPhysicalConfirmation": cr.info["needsPhysicalConfirmation"], "needsConfirmation": cr.info["needsConfirmation"], "aborted": cr.info["aborted"], "deniedByUser": cr.info["deniedByUser"], "timedOut": cr.info["timedOut"]]), cr.error)
     }
-    guard let raw = captureRawCGImage(windowId: tWid, winRec: winRec, displayIndex: disp, format: "jpeg", scale: 1.0, maxWidth: nil, allowStatic: true, preferWarm: true) else {
-        return (false, ["ok": false], "Unable to capture target for click_template")
-    }
-    let crop = cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: reg, maxWidth: nil)
-    let tplScale = max(1.0, args.dbl("template_scale") ?? 1.0)
-    let nw = max(4, Int(round(Double(tpl.image.width) / tplScale))), nh = max(4, Int(round(Double(tpl.image.height) / tplScale)))
-    let tMatch = CFAbsoluteTimeGetCurrent()
-    guard let hGray = renderGrayPixels(crop.image, width: crop.lw, height: crop.lh), let nGray = renderGrayPixels(tpl.image, width: nw, height: nh) else {
-        return (false, ["ok": false], "Failed to rasterize grayscale buffers for template match")
-    }
-    let minScore = min(0.99, max(0.5, args.dbl("min_score") ?? 0.85))
-    guard let hit = matchTemplateGray(haystack: hGray, hw: crop.lw, hh: crop.lh, needle: nGray, nw: nw, nh: nh, minScore: minScore) else {
-        return (false, ["ok": false, "matched": false, "template": tplSpec, "matchMs": msSince(tMatch)], "Template '\(tplSpec)' not found (min_score=\(minScore))")
-    }
-    let baseOrigin = winRec?.bounds.origin ?? displayInfoForIndex(disp)?.bounds.origin ?? .zero
-    let ox = Double(baseOrigin.x) + Double(crop.regionOrigin?["x"] ?? 0)
-    let oy = Double(baseOrigin.y) + Double(crop.regionOrigin?["y"] ?? 0)
-    let fx = Int(round(ox)) + hit.x, fy = Int(round(oy)) + hit.y, cx = fx + nw / 2, cy = fy + nh / 2
-    let act = args.low("action", "click"), safeAct = (act == "double_click" || act == "right_click") ? act : "click"
-    var bgArgs: [String: Any] = ["action": safeAct, "x": Double(cx), "y": Double(cy), "coord_space": "screen"]
-    if let app = args["app"] { bgArgs["app"] = app }; if let pid = args["pid"] { bgArgs["pid"] = pid } else if let w = winRec { bgArgs["pid"] = Int(w.pid) }
-    if let wid = tWid { bgArgs["window_id"] = wid }; if args["fallback_foreground"] != nil { bgArgs["fallback_foreground"] = args["fallback_foreground"] }
-    if bgArgs["pid"] == nil && bgArgs["app"] == nil, let fm = NSWorkspace.shared.frontmostApplication { bgArgs["pid"] = Int(fm.processIdentifier) }
-    let r = performBgInput(bgArgs, ctx: ctx)
-    var info = r.info; info["matched"] = true; info["template"] = tplSpec; info["score"] = round(hit.score * 1000) / 1000; info["cx"] = cx; info["cy"] = cy; info["frame"] = ["x": fx, "y": fy, "w": nw, "h": nh]; info["matchMs"] = msSince(tMatch)
-    return (r.ok, info, r.error)
+    if idx == maxS { break }
+    let curH = ocr?.dhash ?? sampleFrame(target)?.dhash
+    if let ch = curH, let ph = prevH, hamming(ch, ph) == 0 {
+      streak += 1
+      if streak >= 2 { return errRes("Reached end of scroll without '\(q)'", ["found": false, "endOfScroll": true, "scrolls": idx, "query": q, "waitedMs": msSince(t0)]) }
+    } else { streak = 0 }
+    prevH = curH
+    let sr = performBgInput(dict(["action": "scroll", "delta_y": dy, "delta_x": dx, "app": args["app"], "pid": args["pid"], "window_id": args["window_id"], "x": args["x"], "y": args["y"], "fallback_foreground": args["fallback_foreground"]]), ctx: ctx, scope: scope)
+    if !sr.ok { return sr }
+    pause(Double(delayMs) / 1000)
+  }
+  return errRes("Target '\(q)' not found after \(maxS) scrolls", ["found": false, "scrolls": maxS, "query": q, "waitedMs": msSince(t0)])
 }
-private func runSmartClickStep(_ args: [String: Any], ctx: ClientContext) -> ToolRes {
-    if isAbortActive() { return abortResult() }
-    guard let q = args.str("query"), !q.isEmpty else { return (false, [:], "Missing required parameter: query") }
-    let act = args.low("action", "click")
-    let tryAx = (act == "click" || act == "press" || act == "confirm") && (args["app"] != nil || args["pid"] != nil || args["window_id"] != nil)
-    if tryAx {
-        var axArgs: [String: Any] = ["action": act == "confirm" ? "confirm" : "press", "query": q]
-        if let app = args["app"] { axArgs["app"] = app }
-        if let pid = args["pid"] { axArgs["pid"] = pid }
-        else if let wid = args.int("window_id"), let w = resolveWindowRecord(appName: nil, windowId: wid, pid: nil) { axArgs["pid"] = Int(w.pid) }
-        if let wt = args["window_title"] { axArgs["window_title"] = wt }
-        if let role = args["role"] { axArgs["role"] = role }
-        let axRes = performAxAction(axArgs, ctx: ctx)
-        if axRes.ok || (axRes.info["aborted"] as? Bool) == true || (axRes.info["needsConfirmation"] as? Bool) == true || (axRes.info["guided"] as? Bool) == true || (axRes.info["dryRun"] as? Bool) == true {
-            var info = axRes.info; info["strategy"] = "ax"; return (axRes.ok, info, axRes.error)
-        }
+func interpolateParams(_ value: Any, params: Dict) -> Any {
+  if params.isEmpty { return value }
+  if let s = value as? String {
+    var out = "", cur = s.startIndex
+    while let open = s[cur...].range(of: "{{") {
+      out += s[cur..<open.lowerBound]
+      if let close = s[open.upperBound...].range(of: "}}") {
+        let key = String(s[open.upperBound..<close.lowerBound])
+        if !key.contains("{{"), let val = params[key] { (out, cur) = (out + "\(val)", close.upperBound); continue }
+      }
+      (out, cur) = (out + "{{", open.upperBound)
     }
-    let ocrRes = runClickTextStep(args, ctx: ctx)
-    var info = ocrRes.info; info["strategy"] = "ocr"; if tryAx { info["axFallback"] = true }
-    return (ocrRes.ok, info, ocrRes.error)
+    return out + s[cur...]
+  }
+  if let arr = value as? [Any] { return arr.map { interpolateParams($0, params: params) } }
+  if let d = value as? Dict { return d.mapValues { interpolateParams($0, params: params) } }
+  return value
 }
-private func runScrollUntilStep(_ args: [String: Any], ctx: ClientContext) -> ToolRes {
-    if isAbortActive() { return abortResult() }
-    guard let q = args.str("query"), !q.isEmpty else { return (false, [:], "Missing required parameter: query") }
-    let mode = readExecMode(ctx)
-    if mode == "guide" || mode == "dry_run" {
-        return previewBlocked(mode: mode, action: "scroll_until", title: "🧪 预演 scroll_until：\(q)", extra: ["query": q, "maxScrolls": min(20, max(1, args.int("max_scrolls") ?? 8))], rect: nil, ctx: ctx)
-    }
-    let maxScrolls = min(20, max(1, args.int("max_scrolls") ?? 8)), delayMs = min(1000, max(40, args.int("delay_ms") ?? 140))
-    let dir = args.low("direction", "down"), mag = abs(args.int("delta") ?? 5), wantClick = args.bool("click", false), exact = args.bool("exact")
-    let dy = dir == "up" ? mag : (dir == "down" ? -mag : 0), dx = dir == "left" ? mag : (dir == "right" ? -mag : 0)
-    let pi = resolveRunningPid(appName: args["app"] as? String, explicitPid: args.i32("pid"))
-    let wt = args["window_title"] as? String, role = args.str("role"), t0 = CFAbsoluteTimeGetCurrent()
-    let target = waitTarget(args); var prevHash: UInt64? = nil, unchangedStreak = 0
-    for stepIdx in 0...maxScrolls {
-        if isAbortActive() { return abortResult() }
-        if let p = pi {
-            let (nodes, map, _) = collectAxTree(pid: p.pid, windowTitle: wt, query: q, maxDepth: 6, maxNodes: 15, interactiveOnly: false, includeActions: false)
-            let match = (role != nil && !role!.isEmpty) ? nodes.first(where: { ($0["role"] as? String) == role }) : nodes.first
-            if let m = match, let ref = m["ref"] as? String {
-                ctx.axStore.replaceSnapshot(map, pid: p.pid, windowTitle: wt)
-                var info: [String: Any] = ["ok": true, "found": true, "strategy": "ax", "scrolls": stepIdx, "ref": ref, "waitedMs": msSince(t0)]
-                if let t = m["title"] { info["title"] = t }; if let cx = m["cx"] { info["cx"] = cx }; if let cy = m["cy"] { info["cy"] = cy }
-                if wantClick {
-                    let cr = performAxAction(["ref": ref, "pid": Int(p.pid), "action": "press"], ctx: ctx)
-                    info["clicked"] = cr.ok; if let err = cr.error { info["clickError"] = err }
-                    return (cr.ok, info, cr.error)
-                }
-                return (true, info, nil)
-            }
-        }
-        if let ocr = captureAndOcrTarget(args, preferWarm: true, queryHint: q), let hit = matchOcrHit(ocr.hits, query: q, exact: exact, occurrence: args.int("occurrence") ?? 0) {
-            var info: [String: Any] = ["ok": true, "found": true, "strategy": "ocr", "scrolls": stepIdx, "matchedText": hit.text, "cx": hit.cx, "cy": hit.cy, "frame": hit.frame, "waitedMs": msSince(t0)]
-            if wantClick {
-                var bgArgs: [String: Any] = ["action": "click", "x": Double(hit.cx), "y": Double(hit.cy), "coord_space": "screen"]
-                if let app = args["app"] { bgArgs["app"] = app }; if let pid = args["pid"] { bgArgs["pid"] = pid } else if let w = ocr.winRec { bgArgs["pid"] = Int(w.pid) }
-                if let wid = ocr.tWid { bgArgs["window_id"] = wid }; if args["fallback_foreground"] != nil { bgArgs["fallback_foreground"] = args["fallback_foreground"] }
-                let cr = performBgInput(bgArgs, ctx: ctx)
-                info["clicked"] = cr.ok; if let err = cr.error { info["clickError"] = err }
-                return (cr.ok, info, cr.error)
-            }
-            return (true, info, nil)
-        }
-        if stepIdx == maxScrolls { break }
-        let curHash = sampleFrame(target)?.dhash
-        if let ch = curHash, let ph = prevHash, hammingDistance(ch, ph) == 0 { unchangedStreak += 1; if unchangedStreak >= 2 { return (false, ["ok": false, "found": false, "endOfScroll": true, "scrolls": stepIdx, "query": q, "waitedMs": msSince(t0)], "Reached end of scroll without finding '\(q)'") } }
-        else { unchangedStreak = 0 }
-        prevHash = curHash
-        var scArgs: [String: Any] = ["action": "scroll", "delta_y": dy, "delta_x": dx]
-        if let app = args["app"] { scArgs["app"] = app }; if let pid = args["pid"] { scArgs["pid"] = pid }
-        if let wid = args["window_id"] { scArgs["window_id"] = wid }; if let x = args["x"] { scArgs["x"] = x }; if let y = args["y"] { scArgs["y"] = y }
-        if args["fallback_foreground"] != nil { scArgs["fallback_foreground"] = args["fallback_foreground"] }
-        let sr = performBgInput(scArgs, ctx: ctx)
-        if !sr.ok { return sr }
-        Thread.sleep(forTimeInterval: Double(delayMs) / 1000)
-    }
-    return (false, ["ok": false, "found": false, "scrolls": maxScrolls, "query": q, "waitedMs": msSince(t0)], "Target '\(q)' not found after \(maxScrolls) scrolls")
+func recipePath(_ name: String, _ ctx: ClientContext) -> String? { isValidSafeAssetName(name) ? "\(configSubdir(ctx, "recipes"))/\(name).json" : nil }
+func flattenBatchSteps(_ steps: [Dict], depth: Int = 0) -> [Dict] {
+  guard depth < 4 else { return [] }
+  return steps.flatMap { s -> [Dict] in
+    let sa = s.dict("args") ?? s
+    return [s] + (s.dict("fallback").map { flattenBatchSteps([$0], depth: depth + 1) } ?? []) + (sa.arr("then").map { flattenBatchSteps($0, depth: depth + 1) } ?? []) + (sa.arr("else").map { flattenBatchSteps($0, depth: depth + 1) } ?? [])
+  }
 }
-private func interpolateParams(_ value: Any, params: [String: Any]) -> Any {
-    if params.isEmpty { return value }
-    if let s = value as? String {
-        var out = s
-        for (k, v) in params { out = out.replacingOccurrences(of: "{{\(k)}}", with: "\(v)") }
-        return out
-    }
-    if let arr = value as? [Any] { return arr.map { interpolateParams($0, params: params) } }
-    if let dict = value as? [String: Any] {
-        var out: [String: Any] = [:]; for (k, v) in dict { out[k] = interpolateParams(v, params: params) }; return out
-    }
-    return value
+
+func runCaptureTool(_ args: Dict, ctx: ClientContext, preferWarm: Bool = false) -> (content: [Dict], isError: Bool) {
+  let t0 = nowT(), rt = resolveTarget(args), t = rt.target, errOut: (String) -> ([Dict], Bool) = { ([["type": "text", "text": jsonString(["ok": false, "error": $0])]], true) }
+  if rt.missingWin { return errOut("No window found for app '\(args.str("app") ?? "")'") }
+  let fmt = (args.low("format", "jpeg") == "png") ? "png" : "jpeg", qual = args.dbl("quality") ?? 0.78, scale = args.dbl("scale") ?? 1.0
+  let mw = args.int("max_width"), skipUnc = args.bool("skip_if_unchanged"), som = args.bool("som"), somMax = args.clamp("som_max_nodes", 5, 150, 60), saveP = args.str("save_path")
+  let wantOcrOnly = args.bool("ocr_only"), wantText = !som && !wantOcrOnly && !args.bool("ocr") && args.bool("text", ctx.env["MAC_CONTROL_CAPTURE_TEXT"] != "0")
+  let wantOcr = wantOcrOnly || wantText || args.bool("ocr"), ocrMax = args.clamp("ocr_max", 5, 250, wantText ? 200 : 80)
+  guard let raw = captureRawCGImage(t, format: fmt, scale: scale, maxW: (t.reg == nil && (!wantOcr || wantOcrOnly)) ? (wantOcrOnly ? (mw ?? 1600) : mw) : nil, preferWarm: preferWarm) else { return errOut("Capture failed on all backends") }
+  let crop = cropResizeAndSom(raw.image, lw: raw.lw, lh: raw.lh, region: t.reg, maxW: som ? nil : mw), hb = computeDHashAndBlank(crop.image)
+  let regTag = crop.regOrigin.map { "\($0["x"] ?? 0),\($0["y"] ?? 0),\(crop.lw)x\(crop.lh)" } ?? "full", somPid = som ? (t.rec?.pid ?? frontApp?.processIdentifier) : nil
+  let maySkip = skipUnc && (!som || ctx.axStore.matches(pid: somPid, windowTitle: t.rec?.title)), cropExact = contentHashImage(crop.image)
+  let hSt = ctx.frameHashCache.check(key: "\(t.key):\(regTag):\(mw ?? 0):som=\(som ? 1 : 0)", hash: hb.hash, exact: cropExact, mayskip: maySkip)
+  var meta = dict(["ok": true, "backend": raw.backend, "format": fmt, "logicalWidth": crop.lw, "logicalHeight": crop.lh, "frameHash": dHashHex(hb.hash), "changed": hSt.changed, "blankFrame": hb.blank ? true : nil, "hint": hb.blank ? "Captured frame is blank/occluded; bring window forward or capture display." : nil, "windowId": t.wid, "regionOrigin": crop.regOrigin, "pid": t.rec.map { Int($0.pid) }, "app": t.rec?.app, "bounds": t.rec?.boundsDict, "display": t.rec == nil ? t.disp : nil])
+  func stamp(_ img: CGImage) { meta = merge(meta, ["pixelWidth": img.width, "pixelHeight": img.height, "scaleX": round(Double(img.width) / Double(crop.lw) * 1000) / 1000, "scaleY": round(Double(img.height) / Double(crop.lh) * 1000) / 1000]) }
+  if maySkip && !hSt.changed {
+    stamp(crop.image)
+    meta = merge(meta, ["contentChanged": hSt.contentChanged ? true : nil, "hint": hSt.contentChanged ? "Small pixel changes; capture without skip_if_unchanged to see them." : nil, "skippedImage": true, "sizeBytes": 0, "elapsedMs": msSince(t0)])
+    return ([["type": "text", "text": jsonString(meta)]], false)
+  }
+  var finalImg = crop.image, preEnc: Data? = nil
+  let baseO = (wantOcr || som) ? t.origin : .zero, oxCap = Double(baseO.x) + Double(crop.regOrigin?["x"] ?? 0), oyCap = Double(baseO.y) + Double(crop.regOrigin?["y"] ?? 0)
+  if wantOcr {
+    let needRes = !som && !hb.blank && (crop.image.width > 1600 || (crop.image.width < 1600 && mw.map { raw.image.width > $0 } == true))
+    let srcOcr = needRes ? cropResizeAndSom(raw.image, lw: raw.lw, lh: raw.lh, region: t.reg, maxW: 1600).image : crop.image
+    let tOcr = nowT(), useFast = args["ocr_fast"] != nil ? args.bool("ocr_fast") : matchAppHints(pid: t.rec?.pid, appName: t.rec?.app ?? args.str("app"), hints: _asciiFastOcrHints, includeCustom: true, fallbackFront: true)
+    let grp = (!wantOcrOnly && !som) ? DispatchGroup() : nil; var encOut: Data? = nil
+    if let g = grp { g.enter(); DispatchQueue.global(qos: .userInitiated).async { encOut = encodeCGImage(finalImg, format: fmt, quality: qual); g.leave() } }
+    let hits = hb.blank ? [] : runVisionOcr(srcOcr, lw: crop.lw, lh: crop.lh, ox: oxCap, oy: oyCap, fast: useFast, maxItems: ocrMax, preHash: needRes ? nil : cropExact)
+    grp?.wait(); preEnc = encOut
+    let ocrDicts: [Dict] = hits.map { ["text": $0.text, "cx": $0.cx, "cy": $0.cy, "frame": $0.frame, "confidence": $0.confidence] }
+    meta = merge(meta, wantText ? ["ocrMs": msSince(tOcr), "screenText": screenTextLines(hits)] : ["ocrMs": msSince(tOcr), "ocr": true, "ocrCount": hits.count, "ocrElements": ocrDicts])
+  }
+  if som {
+    if let pid = somPid, pid > 0 {
+      let (axNodes, axMap, _) = collectAxTree(pid: pid, windowTitle: t.rec?.title, query: nil, maxDepth: 6, maxNodes: somMax, interactiveOnly: true, includeActions: false)
+      ctx.axStore.replaceSnapshot(axMap, pid: pid, windowTitle: t.rec?.title)
+      let proc = cropResizeAndSom(raw.image, lw: raw.lw, lh: raw.lh, region: t.reg, maxW: mw, somNodes: axNodes, origin: baseO)
+      finalImg = proc.image; meta = merge(meta, ["som": true, "somCount": proc.drawn.count, "somElements": proc.drawn])
+    } else { meta = merge(meta, ["som": true, "somCount": 0, "somElements": []]) }
+  }
+  stamp(finalImg)
+  if wantOcrOnly { return ([["type": "text", "text": jsonString(merge(meta, ["ocrOnly": true, "skippedImage": true, "sizeBytes": 0, "elapsedMs": msSince(t0)]))]], false) }
+  guard let enc = preEnc ?? encodeCGImage(finalImg, format: fmt, quality: qual) else { return errOut("CGImage encode failed") }
+  if let sp = saveP, !sp.isEmpty {
+    let exp = (sp as NSString).expandingTildeInPath
+    do { try fm.createDirectory(atPath: (exp as NSString).deletingLastPathComponent, withIntermediateDirectories: true); try enc.write(to: URL(fileURLWithPath: exp)); chmod(exp, 0o600); meta["savedPath"] = sp }
+    catch { meta["saveError"] = error.localizedDescription }
+  }
+  meta = merge(meta, ["sizeBytes": enc.count, "elapsedMs": msSince(t0)])
+  emitHudEvent(["event": "capture_flash", "title": "📸 后台抓帧", "detail": t.rec?.app ?? "显示器 \(t.disp)", "status": "active", "quiet": true], ctx: ctx)
+  return ([["type": "image", "data": enc.base64EncodedString(), "mimeType": fmt == "png" ? "image/png" : "image/jpeg"], ["type": "text", "text": jsonString(meta)]], false)
 }
-private func saveRecipeFile(name: String, description: String?, steps: [[String: Any]], actionSpeed: String?, pauseOnMove: Bool?, ctx: ClientContext) -> ToolRes {
-    guard isValidSafeAssetName(name) else { return (false, ["ok": false], "Invalid recipe name '\(name)'; use [A-Za-z0-9._-] (max 64 chars)") }
-    guard !steps.isEmpty else { return (false, ["ok": false], "Cannot save empty recipe '\(name)'") }
-    let dir = configSubdir(ctx, "recipes")
-    do {
-        try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true); chmod(dir, 0o700)
-        var doc: [String: Any] = ["name": name, "steps": steps, "updatedAt": Int(Date().timeIntervalSince1970)]
-        if let d = description, !d.isEmpty { doc["description"] = d }
-        if let sp = actionSpeed, !sp.isEmpty { doc["action_speed"] = sp }
-        if let pm = pauseOnMove { doc["pause_on_mouse_move"] = pm }
-        let fp = "\(dir)/\(name).json"
-        try Data((jsonString(doc) + "\n").utf8).write(to: URL(fileURLWithPath: fp), options: .atomic); chmod(fp, 0o600)
-        return (true, ["ok": true, "savedRecipe": name, "stepCount": steps.count, "path": fp], nil)
-    } catch { return (false, ["ok": false], "Failed to save recipe '\(name)': \(error.localizedDescription)") }
+func buildStatusDict(_ ctx: ClientContext) -> Dict {
+  var sck = false, warmCount = 0
+  if #available(macOS 14.0, *) { (sck, warmCount) = (true, WarmStreamManager.shared.activeStreamCount) }
+  let cfg = readConfigCached(for: ctx)
+  return gCoordinator.metricsDict(clientId: ctx.clientId, extra: ["version": "2.3.0", "execMode": cfg.execMode, "actionSpeed": cfg.actionSpeed, "axTrusted": AXIsProcessTrusted(), "screenCaptureAccess": CGPreflightScreenCaptureAccess(), "screenCaptureKitAvailable": sck, "warmStreamActive": warmCount > 0, "warmStreamCount": warmCount, "skyLightAvailable": gSkyLightAvailable, "virtualDisplayAvailable": gVirtualDisplayAvailable, "aborted": isAbortActive(), "cachedAxNodes": ctx.axStore.count, "idleSeconds": round(humanIdleSeconds() * 100) / 100, "frontmostApp": frontApp?.localizedName ?? "", "brokerMode": gIsBrokerDaemon])
 }
-private func loadRecipeFile(name: String, ctx: ClientContext) -> (doc: [String: Any]?, error: String?) {
-    guard isValidSafeAssetName(name) else { return (nil, "Invalid recipe name '\(name)'") }
-    let fp = "\(configSubdir(ctx, "recipes"))/\(name).json"
-    guard let data = try? Data(contentsOf: URL(fileURLWithPath: fp)), let doc = parseJSONObject(data) else { return (nil, "Recipe '\(name)' not found") }
-    return (doc, nil)
-}
-private func listRecipeFiles(ctx: ClientContext) -> [[String: Any]] {
-    let dir = configSubdir(ctx, "recipes")
-    guard let entries = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
-    return entries.filter { $0.hasSuffix(".json") }.sorted().compactMap { fn in
+func executeTool(name: String, args: Dict, ctx: ClientContext) -> (content: [Dict], isError: Bool) {
+  gCoordinator.touchActivity()
+  let textRes: (Dict, Bool) -> ([Dict], Bool) = { ([["type": "text", "text": jsonString($0)]], $1) }
+  let wrap: (ToolRes) -> ([Dict], Bool) = { textRes(merge($0.info, ["error": $0.error]), !$0.ok) }
+  switch name {
+  case "status": if args.bool("clear_abort") { clearAbortFlag() }; return textRes(buildStatusDict(ctx), false)
+  case "lease": return wrap(runLeaseTool(args, ctx: ctx))
+  case "windows":
+    let t0 = nowT(), allRaw = listAppWindows(appFilter: args.s("app"), onScreenOnly: false, includeAll: true), kept = args.bool("include_all") ? allRaw : allRaw.filter { !isGhostWindow($0) }
+    let list: [Dict] = ((kept.isEmpty && !(args.s("app") ?? "").isEmpty) ? allRaw : kept).map { ["windowId": $0.windowId, "pid": Int($0.pid), "app": $0.app, "title": $0.title, "bounds": $0.boundsDict, "layer": $0.layer, "isOnScreen": $0.isOnScreen] }
+    return textRes(["ok": true, "count": list.count, "filteredOut": max(0, allRaw.count - list.count), "frontmostApp": frontApp?.localizedName ?? "", "elapsedMs": msSince(t0), "windows": list], false)
+  case "capture": return runCaptureTool(args, ctx: ctx)
+  case "ax_tree":
+    let t0 = nowT()
+    guard let pi = resolveRunningPid(appName: args.s("app"), explicitPid: args.i32("pid")) else { return textRes(["ok": false, "error": "Target app/pid not running"], true) }
+    let wantLines = args.low("format", "json") == "lines", wt = args.s("window_title")
+    let (nodes, map, manualAx) = collectAxTree(pid: pi.pid, windowTitle: wt, query: args.s("query"), maxDepth: args.clamp("max_depth", 1, 12, 6), maxNodes: args.clamp("max_nodes", 1, 500, 80), interactiveOnly: args.bool("interactive_only", true), includeActions: !wantLines)
+    ctx.axStore.replaceSnapshot(map, pid: pi.pid, windowTitle: wt)
+    let compactLines = formatAxLines(nodes)
+    if args["query"] == nil { ctx.axStore.seedObservation(key: "\(pi.pid):\(wt ?? "")", lines: compactLines, screenText: nil) }
+    let w = resolveWindowRecord(appName: pi.app, windowId: nil, pid: pi.pid)
+    return textRes(dict(["ok": true, "pid": Int(pi.pid), "app": pi.app, "frontmostApp": frontApp?.localizedName ?? "", "manualAxEnabled": manualAx, "count": nodes.count, "elapsedMs": msSince(t0), "lines": wantLines ? compactLines : nil, "nodes": wantLines ? nil : compactAxNodes(nodes, verbose: args.bool("verbose")), "windowId": w?.windowId, "windowTitle": w?.title, "bounds": w?.boundsDict]), false)
+  case "ax_action", "bg_input":
+    let execMode = readConfigCached(for: ctx).execMode, needFg = (name == "bg_input" && args.bool("fallback_foreground"))
+    let obsPid = resolveRunningPid(appName: args.s("app"), explicitPid: args.i32("pid"))?.pid ?? args.int("window_id").flatMap { resolveWindowRecord(appName: nil, windowId: $0, pid: nil)?.pid } ?? (ctx.axStore.target.pid > 0 ? ctx.axStore.target.pid : nil)
+    let preLock = execMode != "guide" && execMode != "dry_run" && !(needFg && execMode == "background") && obsPid != nil
+    return wrap(withCoordination(ctx: ctx, scope: CoordScope(), pids: preLock ? [obsPid!] : [], windowId: args.int("window_id"), fg: false) { sc in
+      var r = name == "ax_action" ? performAxAction(args, ctx: ctx, scope: sc) : performBgInput(args, ctx: ctx, scope: sc)
+      if r.ok, args.bool("observe", true), let tree = observeAfter(args, ctx: ctx) { r.info["tree"] = tree }
+      return r
+    })
+  case "annotate": return wrap(runAnnotateTool(args, ctx: ctx))
+  case "observe_front": return wrap(observeFrontmost())
+  case "batch":
+    let t0 = nowT(), recipeAct = args.low("recipe_action")
+    if recipeAct == "list" {
+      let dir = configSubdir(ctx, "recipes")
+      let list: [Dict] = ((try? fm.contentsOfDirectory(atPath: dir)) ?? []).filter { $0.hasSuffix(".json") }.sorted().compactMap { fn in
         guard let d = try? Data(contentsOf: URL(fileURLWithPath: "\(dir)/\(fn)")), let o = parseJSONObject(d) else { return nil }
-        var item: [String: Any] = ["name": (o["name"] as? String) ?? String(fn.dropLast(5)), "stepCount": (o["steps"] as? [[String: Any]])?.count ?? 0]
-        if let desc = o["description"] as? String { item["description"] = desc }
-        return item
+        return dict(["name": o.s("name") ?? String(fn.dropLast(5)), "stepCount": o.arr("steps")?.count ?? 0, "description": o.s("description")])
+      }
+      return textRes(["ok": true, "count": list.count, "recipes": list], false)
     }
-}
-private func deleteRecipeFile(name: String, ctx: ClientContext) -> ToolRes {
-    guard isValidSafeAssetName(name) else { return (false, ["ok": false], "Invalid recipe name '\(name)'") }
-    let fp = "\(configSubdir(ctx, "recipes"))/\(name).json"
-    guard FileManager.default.fileExists(atPath: fp) else { return (false, ["ok": false], "Recipe '\(name)' not found") }
-    do { try FileManager.default.removeItem(atPath: fp); return (true, ["ok": true, "deletedRecipe": name], nil) }
-    catch { return (false, ["ok": false], "Failed to delete recipe '\(name)': \(error.localizedDescription)") }
-}
-private func flattenBatchSteps(_ steps: [[String: Any]], depth: Int = 0) -> [[String: Any]] {
-    guard depth < 4 else { return [] }
-    var out: [[String: Any]] = []
-    for s in steps {
-        out.append(s)
-        let sa = s["args"] as? [String: Any] ?? s
-        if let fb = s["fallback"] as? [String: Any] { out.append(contentsOf: flattenBatchSteps([fb], depth: depth + 1)) }
-        if let th = sa["then"] as? [[String: Any]] { out.append(contentsOf: flattenBatchSteps(th, depth: depth + 1)) }
-        if let el = sa["else"] as? [[String: Any]] { out.append(contentsOf: flattenBatchSteps(el, depth: depth + 1)) }
+    if recipeAct == "delete" {
+      guard let rn = args.str("recipe"), let fp = recipePath(rn, ctx) else { return wrap(errRes("Invalid or missing recipe name")) }
+      guard fm.fileExists(atPath: fp) else { return wrap(errRes("Recipe '\(rn)' not found")) }
+      do { try fm.removeItem(atPath: fp); return wrap(okRes(["deletedRecipe": rn])) } catch { return wrap(errRes(error.localizedDescription)) }
     }
-    return out
-}
-private func runCaptureTool(_ args: [String: Any], ctx: ClientContext, preferWarm: Bool = false) -> (content: [[String: Any]], isError: Bool) {
-    let t0 = CFAbsoluteTimeGetCurrent(), exWid = args.int("window_id"), appN = args.str("app"), disp = args.int("display") ?? 1
-    let fmt = (args.low("format", "jpeg") == "png") ? "png" : "jpeg", qual = args.dbl("quality") ?? 0.78, scale = args.dbl("scale") ?? 1.0
-    let reg = args["region"] as? [String: Any], mw = args.int("max_width"), skipUnc = args.bool("skip_if_unchanged"), som = args.bool("som"), somMax = min(150, max(5, args.int("som_max_nodes") ?? 60)), saveP = args.str("save_path")
-    let wantOcrOnly = args.bool("ocr_only"), wantText = !som && !wantOcrOnly && !args.bool("ocr") && args.bool("text", ctx.envCaptureText ?? true), wantOcr = wantOcrOnly || wantText || args.bool("ocr"), ocrMax = min(250, max(5, args.int("ocr_max") ?? (wantText ? 200 : 80)))
-    var winRec: WindowRecord? = nil, tWid = exWid
-    if exWid != nil || !(appN ?? "").isEmpty {
-        winRec = resolveWindowRecord(appName: appN, windowId: exWid, pid: nil); tWid = exWid ?? winRec?.windowId
-        if tWid == nil { return ([["type": "text", "text": jsonString(["ok": false, "error": "No window found for app '\(appN ?? "")'"])]], true) }
+    if isAbortActive() { return wrap(abortResult()) }
+    markGuiActivity(); invalidateWindowListCache()
+    var steps = args.arr("steps") ?? [], recipeDoc: Dict? = nil
+    let recipeName = args.str("recipe")
+    if let saveName = args.str("save_recipe"), !saveName.isEmpty {
+      guard let fp = recipePath(saveName, ctx), !steps.isEmpty else { return wrap(errRes("Invalid recipe name or empty steps")) }
+      mkdir700(configSubdir(ctx, "recipes"))
+      let doc = dict(["name": saveName, "steps": steps, "updatedAt": Int(Date().timeIntervalSince1970), "description": args.str("recipe_description").flatMap { $0.isEmpty ? nil : $0 }, "action_speed": args.str("action_speed").flatMap { $0.isEmpty ? nil : $0 }, "pause_on_mouse_move": args["pause_on_mouse_move"] as? Bool])
+      do { try Data((jsonString(doc) + "\n").utf8).write(to: URL(fileURLWithPath: fp), options: .atomic); chmod(fp, 0o600) } catch { return wrap(errRes(error.localizedDescription)) }
+      if args.bool("save_only") { return wrap(okRes(["savedRecipe": saveName, "stepCount": steps.count, "path": fp])) }
     }
-    guard let raw = captureRawCGImage(windowId: tWid, winRec: winRec, displayIndex: disp, format: fmt, scale: scale, maxWidth: (reg == nil && (!wantOcr || wantOcrOnly)) ? (wantOcrOnly ? (mw ?? 1600) : mw) : nil, allowStatic: false, preferWarm: preferWarm) else {
-        return ([["type": "text", "text": jsonString(["ok": false, "error": "Capture failed on all backends"])]], true)
+    if let rn = recipeName, !rn.isEmpty, steps.isEmpty {
+      guard let fp = recipePath(rn, ctx), let d = try? Data(contentsOf: URL(fileURLWithPath: fp)), let doc = parseJSONObject(d), let rSteps = doc.arr("steps") else {
+        return wrap(errRes("Recipe '\(rn)' not found", ["recipe": rn]))
+      }
+      (recipeDoc, steps) = (doc, (interpolateParams(rSteps, params: args.dict("params") ?? [:]) as? [Dict]) ?? rSteps)
     }
-    let cropOnly = cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: reg, maxWidth: som ? nil : mw)
-    let hb = computeDHashAndBlank(cropOnly.image), hash = hb.hash, regTag = cropOnly.regionOrigin.map { "\($0["x"] ?? 0),\($0["y"] ?? 0),\(cropOnly.lw)x\(cropOnly.lh)" } ?? "full"
-    let somPid = som ? (winRec?.pid ?? NSWorkspace.shared.frontmostApplication?.processIdentifier) : nil
-    let maySkip = skipUnc && (!som || ctx.axStore.matches(pid: somPid, windowTitle: winRec?.title))
-    let cropExact = contentHashImage(cropOnly.image)
-    let hSt = ctx.frameHashCache.check(key: "\(tWid.map { "win:\($0)" } ?? "disp:\(disp)"):\(regTag):\(mw ?? 0):som=\(som ? 1 : 0)", hash: hash, exact: cropExact, mayskip: maySkip)
-    var meta: [String: Any] = ["ok": true, "backend": raw.backend, "format": fmt, "logicalWidth": cropOnly.lw, "logicalHeight": cropOnly.lh, "frameHash": dHashHex(hash), "changed": hSt.changed]
-    if hb.blank { meta["blankFrame"] = true; meta["hint"] = "Captured frame is uniform/blank (window may be off-space or occluded); bring it forward via open -a or capture display instead." }
-    if let wid = tWid { meta["windowId"] = wid }; if let ro = cropOnly.regionOrigin { meta["regionOrigin"] = ro }
-    if let w = winRec { meta["pid"] = Int(w.pid); meta["app"] = w.app; meta["bounds"] = w.boundsDict } else { meta["display"] = disp }
-    if maySkip && !hSt.changed {
-        if hSt.contentChanged { meta["contentChanged"] = true; meta["hint"] = "Small pixel changes since the last image you received; capture without skip_if_unchanged (or with region) to see them." }
-        meta["pixelWidth"] = cropOnly.image.width; meta["pixelHeight"] = cropOnly.image.height
-        meta["scaleX"] = round(Double(cropOnly.image.width) / Double(cropOnly.lw) * 1000) / 1000; meta["scaleY"] = round(Double(cropOnly.image.height) / Double(cropOnly.lh) * 1000) / 1000
-        meta["skippedImage"] = true; meta["sizeBytes"] = 0; meta["elapsedMs"] = msSince(t0)
-        return ([["type": "text", "text": jsonString(meta)]], false)
+    let allSteps = flattenBatchSteps(steps), stopOnErr = args.bool("stop_on_error", true), cfg = readConfigCached(for: ctx), execMode = cfg.execMode, isPreview = (execMode == "guide" || execMode == "dry_run")
+    let reqSp = args.low("action_speed").isEmpty ? (recipeDoc?.low("action_speed") ?? "") : args.low("action_speed")
+    let speed = _validActionSpeeds.contains(reqSp) ? reqSp : cfg.actionSpeed, paceSec = speed == "fast" ? 0.0 : (speed == "slow" ? 0.35 : 0.02)
+    let fgTools: Set<String> = ["bg_input", "click_text", "smart_click", "scroll_until", "click_template"], actTools: Set<String> = ["ax_action", "bg_input", "click_text", "smart_click", "scroll_until", "click_template", "open_app"]
+    let batchNeedsFg = !isPreview && execMode != "background" && allSteps.contains { let tl = $0.low("tool"), sa = $0.dict("args") ?? $0; return (fgTools.contains(tl) && sa.bool("fallback_foreground")) || tl == "open_app" }
+    let batchHasOpenApp = allSteps.contains { $0.low("tool") == "open_app" }
+    let batchPids: [Int32] = isPreview ? [] : Array(Set(allSteps.compactMap { s -> Int32? in
+      let tl = s.low("tool"), sa = s.dict("args") ?? s
+      guard actTools.contains(tl) else { return nil }
+      return resolveRunningPid(appName: sa.s("app"), explicitPid: sa.i32("pid"))?.pid ?? sa.int("window_id").flatMap { resolveWindowRecord(appName: nil, windowId: $0, pid: nil)?.pid } ?? (tl == "ax_action" && sa.str("ref") != nil && ctx.axStore.target.pid > 0 ? ctx.axStore.target.pid : nil)
+    })).sorted()
+    var finalContent: [Dict] = [], finalIsErr = false
+    let coordRes = withCoordination(ctx: ctx, scope: CoordScope(), pids: batchPids, fg: batchNeedsFg, restoreApp: !batchHasOpenApp, restoreCursor: !batchHasOpenApp) { batchScope in
+      let pauseOnMove = (args["pause_on_mouse_move"] as? Bool) ?? (recipeDoc?["pause_on_mouse_move"] as? Bool) ?? allSteps.contains { ($0.dict("args") ?? $0).bool("fallback_foreground") }
+      var expCur = CGEvent(source: nil)?.location, paused = false, aborted = false, sawWait = false, baseline: WaitBaseline? = nil, observeArgs = args, firstFailStep: Int? = nil
+      func runSingleStep(_ step: Dict, nextStep: Dict?, depth: Int) -> ToolRes {
+        let tool = step.low("tool"), sa = step.dict("args") ?? step
+        if tool == "sleep" { let ms = sa.clamp("ms", 0, 5000, 100); pause(Double(ms) / 1000); return (true, ["ms": ms], nil) }
+        if tool == "wait_for_change" || tool == "wait_for_text" || tool == "scroll_until" { sawWait = true }
+        for k in ["app", "pid", "window_title"] where sa[k] != nil && tool != "annotate" { if k != "window_title" { (observeArgs["app"], observeArgs["pid"]) = (sa["app"], sa["pid"]) }; observeArgs[k] = sa[k] }
+        if actTools.contains(tool), let ns = nextStep, ns.low("tool") == "wait_for_change" { baseline = captureWaitBaseline(ns.dict("args") ?? ns) }
+        let r: ToolRes
+        switch tool {
+        case "ax_action": r = performAxAction(sa, ctx: ctx, scope: batchScope)
+        case "bg_input": r = performBgInput(sa, ctx: ctx, scope: batchScope)
+        case "wait_for_change": r = runWaitForChangeStep(sa, baseline: baseline); baseline = nil
+        case "annotate": r = runAnnotateTool(sa, ctx: ctx)
+        case "open_app": r = runOpenAppStep(sa, ctx: ctx, scope: batchScope)
+        case "wait_for_element": r = runWaitForElementStep(sa, ctx: ctx)
+        case "wait_for_text": r = runWaitForTextStep(sa)
+        case "click_text": r = runClickTextStep(sa, ctx: ctx, scope: batchScope)
+        case "smart_click": r = runSmartClickStep(sa, ctx: ctx, scope: batchScope)
+        case "scroll_until": r = runScrollUntilStep(sa, ctx: ctx, scope: batchScope)
+        case "click_template": r = runClickTemplateStep(sa, ctx: ctx, scope: batchScope)
+        case "if_element", "if_text":
+          guard depth < 3 else { return errRes("Max conditional nesting depth (3) exceeded") }
+          let q = sa.str("query") ?? ""; var matched = false
+          if !q.isEmpty {
+            if tool == "if_element", let pi = resolveRunningPid(appName: sa.s("app"), explicitPid: sa.i32("pid")), let h = findAxMatch(pid: pi.pid, windowTitle: sa.s("window_title"), query: q, role: sa.str("role")) {
+              matched = true; ctx.axStore.replaceSnapshot(h.map, pid: pi.pid, windowTitle: sa.s("window_title"))
+            } else if tool == "if_text", let res = captureAndOcrTarget(sa, preferWarm: true, queryHint: q) { matched = matchOcrHit(res.hits, query: q, exact: sa.bool("exact")) != nil }
+          }
+          let branch = matched ? "then" : (sa.arr("else") != nil ? "else" : "none"), sub = runStepList((matched ? sa.arr("then") : sa.arr("else")) ?? [], depth: depth + 1)
+          r = (!sub.failed, dict(["ok": !sub.failed, "matched": matched, "branch": branch, "subResults": sub.results, "aborted": sub.aborted ? true : nil]), sub.failed ? "Conditional branch '\(branch)' failed" : nil)
+        default: r = errRes("Unsupported batch step '\(tool)'")
+        }
+        if pauseOnMove && fgTools.contains(tool) && sa.bool("fallback_foreground") { expCur = CGEvent(source: nil)?.location }
+        return r
+      }
+      func runStepList(_ list: [Dict], depth: Int) -> (results: [Dict], failed: Bool, aborted: Bool) {
+        var resList: [Dict] = [], localFail = false, localAbort = false
+        for (idx, step) in list.enumerated() {
+          if isAbortActive() { (localFail, localAbort, aborted) = (true, true, true); resList.append(["step": idx, "tool": "abort_guard", "ok": false, "aborted": true, "error": "Aborted"]); break }
+          if pauseOnMove, (depth > 0 || idx > 0), let exp = expCur, let cur = CGEvent(source: nil)?.location, hypot(cur.x - exp.x, cur.y - exp.y) > 25 {
+            (localFail, paused) = (true, true); hudAct("yield", "✋ 检测到鼠标接管，已暂停", status: "warning", quiet: false, ctx: ctx)
+            resList.append(["step": idx, "tool": "takeover_guard", "ok": false, "pausedByHuman": true, "error": "Paused: mouse moved"]); break
+          }
+          let tool = step.low("tool"), nextSt = (idx + 1 < list.count) ? list[idx + 1] : nil
+          if idx > 0 && paceSec > 0 && actTools.contains(tool) { pause(paceSec) }
+          var r = runSingleStep(step, nextStep: nextSt, depth: depth), e = merge(r.info, ["step": idx, "tool": tool, "ok": r.ok, "error": r.error])
+          if !r.ok && (r.info["aborted"] as? Bool) != true && (r.info["needsConfirmation"] as? Bool) != true && r.info["blockedByMode"] == nil && !paused, let fb = step.dict("fallback") {
+            let pErr = r.error ?? "Primary failed", fr = runSingleStep(fb, nextStep: nextSt, depth: depth + 1)
+            (r, e) = (fr, merge(fr.info, ["step": idx, "tool": tool, "ok": fr.ok, "usedFallback": true, "fallbackTool": fb.low("tool"), "primaryError": pErr, "error": fr.error]))
+          }
+          if (r.info["aborted"] as? Bool) == true { (aborted, localAbort) = (true, true) }
+          if !r.ok && step.bool("optional") && !aborted && !paused { resList.append(merge(e, ["skippedOptional": true, "ok": true])); continue }
+          resList.append(e)
+          if !r.ok { localFail = true; if depth == 0 && firstFailStep == nil { firstFailStep = idx }; if stopOnErr || aborted || paused { break } }
+        }
+        return (resList, localFail, localAbort)
+      }
+      let execOut = runStepList(steps, depth: 0), results = execOut.results, anyFail = execOut.failed
+      var content: [Dict] = [], capSum: Dict? = nil
+      if !paused && !aborted, let capCfg = args.dict("capture_after") {
+        let dMs = capCfg.clamp("delay_ms", 0, 3000, ((results.last?["settled"] as? Bool) == true || (results.last?["found"] as? Bool) == true) ? 0 : 150)
+        if dMs > 0 { pause(Double(dMs) / 1000) }
+        for item in runCaptureTool(capCfg, ctx: ctx, preferWarm: sawWait).content {
+          if item.s("type") == "image" { content.append(item) }
+          else if let txt = item.s("text"), let d = txt.data(using: .utf8), let o = parseJSONObject(d) { capSum = o }
+        }
+      }
+      let acted = allSteps.contains { actTools.contains($0.low("tool")) }
+      let tree = ((args.bool("observe", acted && capSum == nil) || (anyFail && recipeName != nil && !isPreview)) && !paused && !aborted) ? observeAfter(observeArgs, ctx: ctx) : nil
+      let sum = dict(["ok": !anyFail, "actionSpeed": speed, "completedSteps": results.count, "totalSteps": steps.count, "elapsedMs": msSince(t0), "results": results, "recipe": (recipeName?.isEmpty == false) ? recipeName : nil, "failedStep": firstFailStep, "pausedByHuman": paused ? true : nil, "aborted": aborted ? true : nil, "capture": capSum, "tree": tree])
+      content.append(["type": "text", "text": jsonString(sum)]); (finalContent, finalIsErr) = (content, anyFail); return (true, [:], nil)
     }
-    var finalImg = cropOnly.image
-    var preEncoded: Data? = nil
-    let baseOrigin: CGPoint = (wantOcr || som) ? (winRec?.bounds.origin ?? displayInfoForIndex(disp)?.bounds.origin ?? .zero) : .zero
-    let oxCap = Double(baseOrigin.x) + Double(cropOnly.regionOrigin?["x"] ?? 0)
-    let oyCap = Double(baseOrigin.y) + Double(cropOnly.regionOrigin?["y"] ?? 0)
-    if wantOcr {
-        // Only prepare a separate OCR image after the unchanged-frame early return.
-        // A 1600px output already has the OCR resolution and an exact hash.
-        let ocrWidth = 1600
-        let needsOcrResize = !som && !hb.blank && (cropOnly.image.width > ocrWidth ||
-            (cropOnly.image.width < ocrWidth && mw.map { raw.image.width > $0 } == true))
-        let srcOcr = needsOcrResize
-            ? cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: reg, maxWidth: ocrWidth).image
-            : cropOnly.image
-        let tOcr = CFAbsoluteTimeGetCurrent()
-        let useFastOcr = args["ocr_fast"] != nil ? args.bool("ocr_fast") : prefersFastAsciiOcr(pid: winRec?.pid, appName: winRec?.app ?? appN)
-        let preHash = needsOcrResize ? nil : cropExact
-        if !wantOcrOnly && !som {
-            let grp = DispatchGroup()
-            var encOut: Data? = nil
-            grp.enter()
-            DispatchQueue.global(qos: .userInitiated).async { encOut = encodeCGImage(finalImg, format: fmt, quality: qual); grp.leave() }
-            let ocrHits = hb.blank ? [] : runVisionOcr(srcOcr, logicalW: cropOnly.lw, logicalH: cropOnly.lh, originX: oxCap, originY: oyCap, fast: useFastOcr, maxItems: ocrMax, precomputedHash: preHash)
-            grp.wait(); preEncoded = encOut
-            meta["ocrMs"] = msSince(tOcr)
-            if wantText { meta["screenText"] = screenTextLines(ocrHits) } else { meta["ocr"] = true; meta["ocrCount"] = ocrHits.count; meta["ocrElements"] = ocrHitsToDicts(ocrHits) }
-        } else {
-            let ocrHits = hb.blank ? [] : runVisionOcr(srcOcr, logicalW: cropOnly.lw, logicalH: cropOnly.lh, originX: oxCap, originY: oyCap, fast: useFastOcr, maxItems: ocrMax, precomputedHash: preHash)
-            meta["ocrMs"] = msSince(tOcr)
-            if wantText { meta["screenText"] = screenTextLines(ocrHits) } else { meta["ocr"] = true; meta["ocrCount"] = ocrHits.count; meta["ocrElements"] = ocrHitsToDicts(ocrHits) }
-        }
-    }
-    if som {
-        meta["som"] = true
-        if let pid = somPid, pid > 0 {
-            let (axNodes, axMap, _) = collectAxTree(pid: pid, windowTitle: winRec?.title, query: nil, maxDepth: 6, maxNodes: somMax, interactiveOnly: true, includeActions: false)
-            ctx.axStore.replaceSnapshot(axMap, pid: pid, windowTitle: winRec?.title)
-            let proc = cropResizeAndSom(raw.image, logicalW: raw.lw, logicalH: raw.lh, region: reg, maxWidth: mw, somNodes: axNodes, capOriginX: Double(baseOrigin.x), capOriginY: Double(baseOrigin.y))
-            finalImg = proc.image; meta["somCount"] = proc.drawn.count; meta["somElements"] = proc.drawn
-        } else { meta["somCount"] = 0; meta["somElements"] = [] }
-    }
-    meta["pixelWidth"] = finalImg.width; meta["pixelHeight"] = finalImg.height
-    meta["scaleX"] = round(Double(finalImg.width) / Double(cropOnly.lw) * 1000) / 1000; meta["scaleY"] = round(Double(finalImg.height) / Double(cropOnly.lh) * 1000) / 1000
-    if wantOcrOnly {
-        meta["ocrOnly"] = true; meta["skippedImage"] = true; meta["sizeBytes"] = 0; meta["elapsedMs"] = msSince(t0)
-        return ([["type": "text", "text": jsonString(meta)]], false)
-    }
-    guard let enc = preEncoded ?? encodeCGImage(finalImg, format: fmt, quality: qual) else { return ([["type": "text", "text": jsonString(["ok": false, "error": "CGImage encode failed"])]], true) }
-    if let sp = saveP, !sp.isEmpty {
-        let exp = (sp as NSString).expandingTildeInPath
-        do { try FileManager.default.createDirectory(atPath: (exp as NSString).deletingLastPathComponent, withIntermediateDirectories: true); try enc.write(to: URL(fileURLWithPath: exp)); chmod(exp, 0o600); meta["savedPath"] = sp }
-        catch { meta["saveError"] = error.localizedDescription }
-    }
-    meta["sizeBytes"] = enc.count; meta["elapsedMs"] = msSince(t0)
-    emitHudEvent(["event": "capture_flash", "title": "📸 后台抓帧", "detail": winRec?.app ?? "显示器 \(disp)", "status": "active", "quiet": true], ctx: ctx)
-    return ([["type": "image", "data": enc.base64EncodedString(), "mimeType": fmt == "png" ? "image/png" : "image/jpeg"], ["type": "text", "text": jsonString(meta)]], false)
-}
-private func buildStatusDict(_ ctx: ClientContext) -> [String: Any] {
-    var sck = false, warm = false, warmCount = 0
-    if #available(macOS 14.0, *) { sck = true; warmCount = WarmStreamManager.shared.activeStreamCount; warm = warmCount > 0 }
-    let m = gCoordinator.brokerMetrics()
-    return [
-        "ok": true, "version": "2.3.0", "execMode": readExecMode(ctx), "actionSpeed": readActionSpeed(ctx),
-        "axTrusted": AXIsProcessTrusted(), "screenCaptureAccess": CGPreflightScreenCaptureAccess(),
-        "screenCaptureKitAvailable": sck, "warmStreamActive": warm, "warmStreamCount": warmCount,
-        "skyLightAvailable": gSkyLightAvailable, "virtualDisplayAvailable": gVirtualDisplayAvailable,
-        "aborted": isAbortActive(), "cachedAxNodes": ctx.axStore.count,
-        "idleSeconds": round(humanIdleSeconds() * 100) / 100,
-        "frontmostApp": NSWorkspace.shared.frontmostApplication?.localizedName ?? "",
-        "brokerMode": gIsBrokerDaemon, "brokerPid": Int(getpid()), "clientId": ctx.clientId,
-        "connectedClients": m.connectedClients, "activeMutatingOps": m.activeMutatingOps,
-        "activeForeground": m.activeForeground, "foregroundQueueDepth": m.fgQueueDepth,
-        "activeLeases": m.activeLeases, "activePidLocks": m.activePidLocks,
-        "foregroundHandoffCount": m.fgHandoffCount, "lastAgentInputAgeMs": m.lastAgentInputAgeMs,
-    ]
-}
-private func executeTool(name: String, args: [String: Any], ctx: ClientContext) -> (content: [[String: Any]], isError: Bool) {
-    gCoordinator.touchActivity()
-    func wrap(_ r: ToolRes) -> ([[String: Any]], Bool) { var p = r.info; if let e = r.error { p["error"] = e }; return ([["type": "text", "text": jsonString(p)]], !r.ok) }
-    switch name {
-    case "status": if args.bool("clear_abort") { clearAbortFlag() }; return ([["type": "text", "text": jsonString(buildStatusDict(ctx))]], false)
-    case "lease": return wrap(runLeaseTool(args, ctx: ctx))
-    case "windows":
-        let t0 = CFAbsoluteTimeGetCurrent(), incAll = args.bool("include_all")
-        let allRaw = listAppWindows(appFilter: args["app"] as? String, onScreenOnly: false, includeAll: true)
-        let kept = incAll ? allRaw : allRaw.filter { !isGhostWindow($0) }
-        let finalWins = (kept.isEmpty && !(args["app"] as? String ?? "").isEmpty) ? allRaw : kept
-        let list: [[String: Any]] = finalWins.map { w in ["windowId": w.windowId, "pid": Int(w.pid), "app": w.app, "title": w.title, "bounds": w.boundsDict, "layer": w.layer, "isOnScreen": w.isOnScreen] }
-        return ([["type": "text", "text": jsonString(["ok": true, "count": list.count, "filteredOut": max(0, allRaw.count - list.count), "frontmostApp": NSWorkspace.shared.frontmostApplication?.localizedName ?? "", "elapsedMs": msSince(t0), "windows": list])]], false)
-    case "capture": return runCaptureTool(args, ctx: ctx)
-    case "ax_tree":
-        let t0 = CFAbsoluteTimeGetCurrent(); guard let pi = resolveRunningPid(appName: args["app"] as? String, explicitPid: args.i32("pid")) else { return ([["type": "text", "text": jsonString(["ok": false, "error": "Target app/pid not running"])]], true) }
-        let wantLines = args.low("format", "json") == "lines"
-        let wt = args["window_title"] as? String, (nodes, map, manualAx) = collectAxTree(pid: pi.pid, windowTitle: wt, query: args["query"] as? String, maxDepth: min(12, max(1, args.int("max_depth") ?? 6)), maxNodes: min(500, max(1, args.int("max_nodes") ?? 80)), interactiveOnly: args.bool("interactive_only", true), includeActions: !wantLines)
-        ctx.axStore.replaceSnapshot(map, pid: pi.pid, windowTitle: wt)
-        let compactLines = formatAxLines(nodes)
-        if args["query"] == nil { ctx.axStore.seedObservation(key: "\(pi.pid):\(wt ?? "")", lines: compactLines, screenText: nil) }
-        var out: [String: Any] = ["ok": true, "pid": Int(pi.pid), "app": pi.app, "frontmostApp": NSWorkspace.shared.frontmostApplication?.localizedName ?? "", "manualAxEnabled": manualAx, "count": nodes.count, "elapsedMs": msSince(t0)]
-        if wantLines { out["lines"] = compactLines } else { out["nodes"] = compactAxNodes(nodes, verbose: args.bool("verbose")) }
-        if let w = resolveWindowRecord(appName: pi.app, windowId: nil, pid: pi.pid) { out["windowId"] = w.windowId; out["windowTitle"] = w.title; out["bounds"] = w.boundsDict }
-        return ([["type": "text", "text": jsonString(out)]], false)
-    case "ax_action", "bg_input":
-        let execMode = readExecMode(ctx)
-        let obsPid: Int32? = {
-            if let p = resolveRunningPid(appName: args["app"] as? String, explicitPid: args.i32("pid"))?.pid { return p }
-            if let wid = args.int("window_id"), let w = resolveWindowRecord(appName: nil, windowId: wid, pid: nil) { return w.pid }
-            let t = ctx.axStore.target.pid; return t > 0 ? t : nil
-        }()
-        // Acquire L3 -> L2 (if fg in drive mode) -> L1 in strict lock order; release L2 right after input, keep L1 through observeAfter!
-        var outerFgToken: String? = nil
-        var outerPids: [Int32] = []
-        let needFg = (name == "bg_input" && args.bool("fallback_foreground"))
-        if execMode != "guide" && execMode != "dry_run" && !(needFg && execMode == "background"), let p = obsPid {
-            if let blocked = gCoordinator.waitForNoConflictingLease(clientId: ctx.clientId, needsForeground: needFg, pids: [p], windowId: args.int("window_id"), waitMs: ctx.lockTimeoutMs) { return wrap(blocked) }
-            if needFg {
-                let fgRes = gCoordinator.acquireForeground(clientId: ctx.clientId, ctx: ctx, restoreApp: true, restoreCursor: true, waitMs: ctx.lockTimeoutMs)
-                if let err = fgRes.error { return wrap(err) }
-                outerFgToken = fgRes.token
-            }
-            let lr = gCoordinator.acquirePidLocks(clientId: ctx.clientId, pids: [p], waitMs: ctx.lockTimeoutMs)
-            if let err = lr.error {
-                if let tok = outerFgToken { gCoordinator.releaseForeground(clientId: ctx.clientId, token: tok); outerFgToken = nil }
-                return wrap(err)
-            }
-            outerPids = lr.acquired
-        }
-        defer {
-            if let tok = outerFgToken { gCoordinator.releaseForeground(clientId: ctx.clientId, token: tok) }
-            gCoordinator.releasePidLocks(clientId: ctx.clientId, pids: outerPids)
-        }
-        var r = name == "ax_action" ? performAxAction(args, ctx: ctx) : performBgInput(args, ctx: ctx)
-        if let tok = outerFgToken { gCoordinator.releaseForeground(clientId: ctx.clientId, token: tok); outerFgToken = nil }
-        if r.ok, args.bool("observe", true), let tree = observeAfter(args, ctx: ctx) { r.info["tree"] = tree }
-        return wrap(r)
-    case "annotate": return wrap(runAnnotateTool(args, ctx: ctx))
-    case "observe_front": return wrap(observeFrontmost())
-    case "batch":
-        let t0 = CFAbsoluteTimeGetCurrent()
-        let recipeAct = args.low("recipe_action")
-        if recipeAct == "list" {
-            let list = listRecipeFiles(ctx: ctx)
-            return ([["type": "text", "text": jsonString(["ok": true, "count": list.count, "recipes": list])]], false)
-        }
-        if recipeAct == "delete" {
-            guard let rn = args.str("recipe"), !rn.isEmpty else { return wrap((false, ["ok": false], "Missing 'recipe' name for delete")) }
-            return wrap(deleteRecipeFile(name: rn, ctx: ctx))
-        }
-        if isAbortActive() { return wrap(abortResult()) }; markGuiActivity(); invalidateWindowListCache()
-        var steps = args["steps"] as? [[String: Any]] ?? [], recipeName = args.str("recipe"), recipeDoc: [String: Any]? = nil
-        if let saveName = args.str("save_recipe"), !saveName.isEmpty {
-            let sr = saveRecipeFile(name: saveName, description: args.str("recipe_description"), steps: steps, actionSpeed: args.str("action_speed"), pauseOnMove: args["pause_on_mouse_move"] as? Bool, ctx: ctx)
-            if !sr.ok || args.bool("save_only") { return wrap(sr) }
-        }
-        if let rn = recipeName, !rn.isEmpty, steps.isEmpty {
-            let loaded = loadRecipeFile(name: rn, ctx: ctx)
-            guard let doc = loaded.doc, let rSteps = doc["steps"] as? [[String: Any]] else { return wrap((false, ["ok": false, "recipe": rn], loaded.error ?? "Recipe '\(rn)' not found")) }
-            recipeDoc = doc
-            let params = args["params"] as? [String: Any] ?? [:]
-            steps = (interpolateParams(rSteps, params: params) as? [[String: Any]]) ?? rSteps
-        }
-        let allSteps = flattenBatchSteps(steps)
-        let stopOnErr = args.bool("stop_on_error", true)
-        let reqSp = args.low("action_speed").isEmpty ? (recipeDoc?.low("action_speed") ?? "") : args.low("action_speed")
-        let speed = _validActionSpeeds.contains(reqSp) ? reqSp : readActionSpeed(ctx)
-        let paceSec = speed == "fast" ? 0.0 : (speed == "slow" ? 0.35 : 0.02)
-        let execMode = readExecMode(ctx)
-        let isPreview = (execMode == "guide" || execMode == "dry_run")
-        let fgTools: Set<String> = ["bg_input", "click_text", "smart_click", "scroll_until", "click_template"]
-        let actTools: Set<String> = ["ax_action", "bg_input", "click_text", "smart_click", "scroll_until", "click_template", "open_app"]
-        let batchNeedsFg = !isPreview && execMode != "background" && allSteps.contains { s in
-            let tl = s.low("tool"), sa = s["args"] as? [String: Any] ?? s
-            return (fgTools.contains(tl) && sa.bool("fallback_foreground")) || (tl == "open_app")
-        }
-        let batchHasOpenApp = allSteps.contains { $0.low("tool") == "open_app" }
-        let batchPids: [Int32] = {
-            if isPreview { return [] }
-            var pids: [Int32] = []
-            for s in allSteps {
-                let tl = s.low("tool"), sa = s["args"] as? [String: Any] ?? s
-                guard actTools.contains(tl) else { continue }
-                if let p = resolveRunningPid(appName: sa["app"] as? String, explicitPid: sa.i32("pid"))?.pid { pids.append(p) }
-                else if let wid = sa.int("window_id"), let w = resolveWindowRecord(appName: nil, windowId: wid, pid: nil) { pids.append(w.pid) }
-                else if tl == "ax_action", sa.str("ref") != nil, ctx.axStore.target.pid > 0 { pids.append(ctx.axStore.target.pid) }
-            }
-            return Array(Set(pids)).sorted()
-        }()
-        if !isPreview {
-            if let blocked = gCoordinator.waitForNoConflictingLease(clientId: ctx.clientId, needsForeground: batchNeedsFg, pids: batchPids, windowId: nil, waitMs: ctx.lockTimeoutMs) { return wrap(blocked) }
-        }
-        var batchFgToken: String? = nil
-        if batchNeedsFg {
-            let fgRes = gCoordinator.acquireForeground(clientId: ctx.clientId, ctx: ctx, restoreApp: !batchHasOpenApp, restoreCursor: !batchHasOpenApp, waitMs: ctx.lockTimeoutMs)
-            if let err = fgRes.error { return wrap(err) }
-            batchFgToken = fgRes.token
-        }
-        defer { if let tok = batchFgToken { gCoordinator.releaseForeground(clientId: ctx.clientId, token: tok, restoreOnEmpty: !batchHasOpenApp) } }
-        var batchHeldPids: [Int32] = []
-        if !batchPids.isEmpty {
-            let lr = gCoordinator.acquirePidLocks(clientId: ctx.clientId, pids: batchPids, waitMs: ctx.lockTimeoutMs)
-            if let err = lr.error { return wrap(err) }
-            batchHeldPids = lr.acquired
-        }
-        defer { gCoordinator.releasePidLocks(clientId: ctx.clientId, pids: batchHeldPids) }
-        if !isPreview { gCoordinator.beginMutatingOp(clientId: ctx.clientId) }
-        defer { if !isPreview { gCoordinator.endMutatingOp(clientId: ctx.clientId) } }
-
-        let pauseOnMove = (args["pause_on_mouse_move"] as? Bool) ?? (recipeDoc?["pause_on_mouse_move"] as? Bool) ?? allSteps.contains { ($0["args"] as? [String: Any] ?? $0).bool("fallback_foreground") }
-        var expCur = CGEvent(source: nil)?.location, anyFail = false, paused = false, aborted = false, sawWait = false, baseline: WaitBaseline? = nil, observeArgs = args, firstFailStep: Int? = nil
-        func runSingleStep(_ step: [String: Any], nextStep: [String: Any]?, depth: Int) -> ToolRes {
-            let tool = step.low("tool"), sa = step["args"] as? [String: Any] ?? step
-            if tool == "sleep" { let ms = min(5000, max(0, sa.int("ms") ?? 100)); Thread.sleep(forTimeInterval: Double(ms) / 1000); return (true, ["ms": ms], nil) }
-            if tool == "wait_for_change" || tool == "wait_for_text" || tool == "scroll_until" { sawWait = true }
-            for k in ["app", "pid", "window_title"] where sa[k] != nil && tool != "annotate" { if k != "window_title" { observeArgs["app"] = sa["app"]; observeArgs["pid"] = sa["pid"] }; observeArgs[k] = sa[k] }
-            if actTools.contains(tool), let ns = nextStep, ns.low("tool") == "wait_for_change" { baseline = captureWaitBaseline(ns["args"] as? [String: Any] ?? ns) }
-            let r: ToolRes
-            switch tool {
-            case "ax_action": r = performAxAction(sa, ctx: ctx)
-            case "bg_input": r = performBgInput(sa, ctx: ctx)
-            case "wait_for_change": r = runWaitForChangeStep(sa, baseline: baseline); baseline = nil
-            case "annotate": r = runAnnotateTool(sa, ctx: ctx)
-            case "open_app": r = runOpenAppStep(sa, ctx: ctx)
-            case "wait_for_element": r = runWaitForElementStep(sa, ctx: ctx)
-            case "wait_for_text": r = runWaitForTextStep(sa)
-            case "click_text": r = runClickTextStep(sa, ctx: ctx)
-            case "smart_click": r = runSmartClickStep(sa, ctx: ctx)
-            case "scroll_until": r = runScrollUntilStep(sa, ctx: ctx)
-            case "click_template": r = runClickTemplateStep(sa, ctx: ctx)
-            case "if_element", "if_text":
-                guard depth < 3 else { return (false, ["ok": false], "Max conditional nesting depth (3) exceeded") }
-                let q = sa.str("query") ?? ""
-                var matched = false
-                if !q.isEmpty {
-                    if tool == "if_element" {
-                        if let pi = resolveRunningPid(appName: sa["app"] as? String, explicitPid: sa.i32("pid")) {
-                            let (nodes, map, _) = collectAxTree(pid: pi.pid, windowTitle: sa["window_title"] as? String, query: q, maxDepth: 6, maxNodes: 20, interactiveOnly: false, includeActions: false)
-                            let rf = sa.str("role")
-                            matched = (rf != nil && !rf!.isEmpty) ? nodes.contains(where: { ($0["role"] as? String) == rf }) : !nodes.isEmpty
-                            if matched { ctx.axStore.replaceSnapshot(map, pid: pi.pid, windowTitle: sa["window_title"] as? String) }
-                        }
-                    } else {
-                        if let res = captureAndOcrTarget(sa, preferWarm: true, queryHint: q) { matched = matchOcrHit(res.hits, query: q, exact: sa.bool("exact")) != nil }
-                    }
-                }
-                let branch = matched ? "then" : ((sa["else"] as? [[String: Any]]) != nil ? "else" : "none")
-                let subSteps = (matched ? sa["then"] : sa["else"]) as? [[String: Any]] ?? []
-                let sub = runStepList(subSteps, depth: depth + 1)
-                var info: [String: Any] = ["ok": !sub.failed, "matched": matched, "branch": branch, "subResults": sub.results]
-                if sub.aborted { info["aborted"] = true }
-                r = (!sub.failed, info, sub.failed ? "Conditional branch '\(branch)' failed" : nil)
-            default: r = (false, [:], "Unsupported batch step '\(tool)'")
-            }
-            if pauseOnMove && fgTools.contains(tool) && sa.bool("fallback_foreground") { expCur = CGEvent(source: nil)?.location }
-            return r
-        }
-        func runStepList(_ list: [[String: Any]], depth: Int) -> (results: [[String: Any]], failed: Bool, aborted: Bool) {
-            var resList: [[String: Any]] = [], localFail = false, localAbort = false
-            for (idx, step) in list.enumerated() {
-                if isAbortActive() { localFail = true; localAbort = true; aborted = true; resList.append(["step": idx, "tool": "abort_guard", "ok": false, "aborted": true, "error": "Aborted by user double-Esc kill switch"]); break }
-                if pauseOnMove, (depth > 0 || idx > 0), let exp = expCur, let cur = CGEvent(source: nil)?.location, hypot(cur.x - exp.x, cur.y - exp.y) > 25 {
-                    localFail = true; paused = true; emitHudEvent(["event": "action", "action": "yield", "title": "✋ 检测到鼠标接管，已暂停", "status": "warning"], ctx: ctx, ensureRunning: true)
-                    resList.append(["step": idx, "tool": "takeover_guard", "ok": false, "pausedByHuman": true, "error": "Paused: user moved physical mouse"]); break
-                }
-                let tool = step.low("tool")
-                if idx > 0 && paceSec > 0 && actTools.contains(tool) { Thread.sleep(forTimeInterval: paceSec) }
-                let nextSt = (idx + 1 < list.count) ? list[idx + 1] : nil
-                var r = runSingleStep(step, nextStep: nextSt, depth: depth)
-                var e = r.info; e["step"] = idx; e["tool"] = tool; e["ok"] = r.ok; if let err = r.error { e["error"] = err }
-                let isHardBlock = (r.info["aborted"] as? Bool) == true || (r.info["needsConfirmation"] as? Bool) == true || r.info["blockedByMode"] != nil || paused
-                if !r.ok && !isHardBlock, let fb = step["fallback"] as? [String: Any] {
-                    let primaryErr = r.error ?? "Primary step failed"
-                    let fr = runSingleStep(fb, nextStep: nextSt, depth: depth + 1)
-                    var fe = fr.info; fe["step"] = idx; fe["tool"] = tool; fe["ok"] = fr.ok; fe["usedFallback"] = true; fe["fallbackTool"] = fb.low("tool"); fe["primaryError"] = primaryErr
-                    if let ferr = fr.error { fe["error"] = ferr }
-                    r = fr; e = fe
-                }
-                if (r.info["aborted"] as? Bool) == true { aborted = true; localAbort = true }
-                if !r.ok && step.bool("optional") && !aborted && !paused {
-                    e["skippedOptional"] = true; e["ok"] = true; resList.append(e); continue
-                }
-                resList.append(e)
-                if !r.ok {
-                    localFail = true; if depth == 0 && firstFailStep == nil { firstFailStep = idx }
-                    if stopOnErr || aborted || paused { break }
-                }
-            }
-            return (resList, localFail, localAbort)
-        }
-        let execOut = runStepList(steps, depth: 0)
-        let results = execOut.results; anyFail = execOut.failed
-        var content: [[String: Any]] = [], capSum: [String: Any]? = nil
-        if !paused && !aborted, let capCfg = args["capture_after"] as? [String: Any] {
-            let dMs = min(3000, max(0, capCfg.int("delay_ms") ?? ((results.last?["settled"] as? Bool) == true || (results.last?["found"] as? Bool) == true ? 0 : 150))); if dMs > 0 { Thread.sleep(forTimeInterval: Double(dMs) / 1000) }
-            for item in runCaptureTool(capCfg, ctx: ctx, preferWarm: sawWait).content {
-                if (item["type"] as? String) == "image" { content.append(item) }
-                else if let txt = item["text"] as? String, let d = txt.data(using: .utf8), let o = parseJSONObject(d) { capSum = o }
-            }
-        }
-        var sum: [String: Any] = ["ok": !anyFail, "actionSpeed": speed, "completedSteps": results.count, "totalSteps": steps.count, "elapsedMs": msSince(t0), "results": results]
-        if let rn = recipeName, !rn.isEmpty { sum["recipe"] = rn }
-        if let fs = firstFailStep { sum["failedStep"] = fs }
-        if paused { sum["pausedByHuman"] = true }; if aborted { sum["aborted"] = true }; if let cs = capSum { sum["capture"] = cs }
-        let acted = allSteps.contains { actTools.contains($0.low("tool")) }
-        let wantSelfHealObs = anyFail && recipeName != nil && !isPreview
-        if (args.bool("observe", acted && capSum == nil) || wantSelfHealObs), !paused, !aborted, let tree = observeAfter(observeArgs, ctx: ctx) { sum["tree"] = tree }
-        content.append(["type": "text", "text": jsonString(sum)]); return (content, anyFail)
-    default: return ([["type": "text", "text": jsonString(["ok": false, "error": "Unknown tool: \(name)"])]], true)
-    }
+    return coordRes.ok ? (finalContent, finalIsErr) : wrap(coordRes)
+  default: return textRes(["ok": false, "error": "Unknown tool: \(name)"], true)
+  }
 }
 
-// MARK: - Compact MCP Tool Schemas
-private func prop(_ t: String, _ d: String, _ en: [String]? = nil, _ extra: [String: Any] = [:]) -> [String: Any] {
-    var m: [String: Any] = ["type": t, "description": d]; if let e = en { m["enum"] = e }; for (k, v) in extra { m[k] = v }; return m
+func sp(_ t: String, _ en: [String]? = nil, _ x: Dict = [:]) -> Dict {
+  let tm = ["s": "string", "i": "integer", "n": "number", "b": "boolean", "o": "object", "a": "array"]
+  return merge(dict(["type": tm[t] ?? t, "enum": en]), x)
 }
-private func toolSchema(_ name: String, _ desc: String, _ props: [String: Any], _ req: [String] = []) -> [String: Any] {
-    var sc: [String: Any] = ["type": "object", "properties": props]; if !req.isEmpty { sc["required"] = req }
-    return ["name": name, "description": desc, "inputSchema": sc]
+func toolSchema(_ name: String, _ desc: String, _ props: Dict, _ req: [String] = []) -> Dict {
+  ["name": name, "description": desc, "inputSchema": dict(["type": "object", "properties": props, "required": req.isEmpty ? nil : req])]
 }
-private let _toolSchemas: [[String: Any]] = [
-    toolSchema("windows", "Fast (<10ms) CGWindowList query returning real app window IDs, PIDs, apps, titles, and bounds (ghost overlays filtered by default).", ["app": prop("string", "Optional app/title filter."), "include_all": prop("boolean", "Include system ghost/menubar windows (default false).")]),
-    toolSchema("capture", "Capture a window or display. The reply lists the visible text as screenText (\"label @x,y\", screen points), so when your target is listed act on it right away; open the image only for icons, layout or colors. After an action, use that action's reply instead of capturing again.", [
-        "app": prop("string", "Target app."), "window_id": prop("integer", "Explicit CGWindowID."), "display": prop("integer", "1-based display index."),
-        "format": prop("string", "Output format.", ["jpeg","png"]), "quality": prop("number", "JPEG quality 0.1-1.0."), "scale": prop("number", "Scale relative to logical pts."),
-        "region": prop("object", "Logical crop {x,y,width,height}.", nil, ["properties": ["x":["type":"number"],"y":["type":"number"],"width":["type":"number"],"height":["type":"number"]]]),
-        "max_width": prop("integer", "Pixel width cap (160-4096)."), "skip_if_unchanged": prop("boolean", "Omit image if dHash unchanged."),
-        "som": prop("boolean", "Set-of-Mark AX overlay."), "som_max_nodes": prop("integer", "Max SoM nodes (cap 150)."),
-        "text": prop("boolean", "Include screenText (default true; false saves the OCR time when only the picture matters)."),
-        "ocr": prop("boolean", "Attach offline Apple Vision ANE OCR text boxes + cx/cy."), "ocr_only": prop("boolean", "Return OCR text+coords JSON only (0 image bytes, skips read_file)."),
-        "ocr_fast": prop("boolean", "Use fast English-only Vision OCR."), "ocr_max": prop("integer", "Max OCR items (default 80, cap 250)."),
-        "save_path": prop("string", "Optional output file path."),
-    ]),
-    toolSchema("ax_tree", "Inspect sparse AXUIElement tree without stealing focus; returns per-client isolated refs (e1, e2, ...). Use format='lines' for ultra-compact token-saving output.", [
-        "app": prop("string", "Target app or bundle ID."), "pid": prop("integer", "Explicit PID."), "window_title": prop("string", "Window title filter."),
-        "query": prop("string", "Substring filter."), "max_depth": prop("integer", "Max depth (default 6)."), "max_nodes": prop("integer", "Max nodes (default 80, cap 500)."),
-        "interactive_only": prop("boolean", "Filter interactive elements (default true)."), "verbose": prop("boolean", "Include frame, default states and menu actions (default false: enabled=true, focused=false and frame are omitted; use cx/cy)."),
-        "format": prop("string", "Output format: 'lines' ('e1 Button \"Save\" @x,y', ~65% fewer tokens) or 'json' (default).", ["json", "lines"]),
-    ]),
-    toolSchema("ax_action", "Zero-focus AXUIElement action (press/set_value/confirm/show_menu/focus/raise) with physical Confirm Gate and per-app concurrency serialization.", [
-        "ref": prop("string", "AX ref from ax_tree."), "app": prop("string", "Target app."), "pid": prop("integer", "Target PID."),
-        "window_title": prop("string", "Window title filter."), "query": prop("string", "Query when ref omitted."), "role": prop("string", "AX role filter."),
-        "action": prop("string", "AX action.", ["press","set_value","confirm","show_menu","focus","raise"]), "value": prop("string", "Value for set_value."), "confirmed": prop("boolean", "Legacy opt-in flag."),
-        "observe": prop("boolean", "Return the settled UI after the action: compact lines (or incremental diff) plus screenText for web/Electron/canvas (default true)."),
-        "observe_diff": prop("boolean", "Return incremental UI diff vs previous snapshot of same app (default true; false for full compact lines)."),
-    ], ["action"]),
-    toolSchema("bg_input", "Route clicks, scrolls, Unicode typing, or key chords to a background app PID without hijacking cursor (multi-agent FIFO scheduled).", [
-        "app": prop("string", "Target app."), "pid": prop("integer", "Target PID."), "window_id": prop("integer", "Target CGWindowID."),
-        "action": prop("string", "Input action.", ["click","double_click","right_click","scroll","type","key"]),
-        "x": prop("number", "X coord."), "y": prop("number", "Y coord."), "coord_space": prop("string", "Coordinate origin.", ["screen","window"]),
-        "text": prop("string", "Text for type."), "key_mode": prop("string", "Typing strategy: 'auto' (hardware scancode for <=160-char ASCII in VNC/X11/remote desktop, paste for longer, unicode for native apps), 'scancode', 'paste', or 'unicode'.", ["auto","scancode","paste","unicode"]),
-        "keys": prop("string", "Key chord."), "delta_y": prop("integer", "Vertical scroll."), "delta_x": prop("integer", "Horizontal scroll."),
-        "fallback_foreground": prop("boolean", "Polite foreground fallback (serialized via L2 ForegroundLease with queue handoff)."), "observe": prop("boolean", "Return the settled UI after the action (default true)."),
-        "observe_diff": prop("boolean", "Return incremental UI diff vs previous snapshot of same app (default true)."),
-    ], ["action"]),
-    toolSchema("batch", "Run a whole Mini-DSL sequence or saved parameterized recipe in 1 LLM round-trip. Supports smart_click (AX->OCR), scroll_until, if_element, if_text, click_template, per-step optional/fallback, and save_recipe/recipe.", [
-        "steps": prop("array", "Ordered list of {tool, args, optional?, fallback?}.", nil, ["items": ["type": "object", "required": ["tool"], "properties": [
-            "tool": prop("string", "Step type.", ["open_app","wait_for_element","wait_for_text","wait_for_change","click_text","smart_click","scroll_until","if_element","if_text","click_template","ax_action","bg_input","annotate","sleep"]),
-            "args": prop("object", "Step params: smart_click {app?,query,role?,exact?}; scroll_until {app?,query,direction?,max_scrolls?,click?}; if_element/if_text {app?,query,then:[...],else?:[...]}; click_template {template,app?,min_score?}; open_app/wait_*/click_text/ax_action/bg_input/sleep."),
-            "optional": prop("boolean", "Ignore failure on this step (e.g. optional popup) and continue."),
-            "fallback": prop("object", "Fallback {tool, args} executed in-place if this step fails."),
-        ]]]),
-        "recipe": prop("string", "Run a saved parameterized recipe by name (from ~/.config/antigravity-mac-control/recipes/<name>.json)."),
-        "params": prop("object", "Key-value map substituted into {{key}} placeholders when running a recipe."),
-        "save_recipe": prop("string", "Save 'steps' as a reusable recipe under this name."),
-        "save_only": prop("boolean", "When true with save_recipe, save without executing steps."),
-        "recipe_description": prop("string", "Optional short description stored with save_recipe."),
-        "recipe_action": prop("string", "Manage saved recipes: 'list' or 'delete' (with recipe name).", ["list", "delete"]),
-        "stop_on_error": prop("boolean", "Stop on first error."), "pause_on_mouse_move": prop("boolean", "Pause on >25pt human mouse move."),
-        "action_speed": prop("string", "Optional hand speed pacing override.", ["slow","balanced","fast"]),
-        "capture_after": prop("object", "Optional capture config + delay_ms."), "observe": prop("boolean", "Return the settled UI after all steps (default true unless capture_after is set)."),
-        "observe_diff": prop("boolean", "Return incremental UI diff vs previous snapshot (default true)."),
-    ]),
-    toolSchema("annotate", "Draw non-intrusive HUD highlight/callout (box/circle/pulse + label) without clicking.", [
-        "x": prop("number", "Top-left X."), "y": prop("number", "Top-left Y."), "width": prop("number", "Width."), "height": prop("number", "Height."),
-        "label": prop("string", "Optional label."), "style": prop("string", "Style.", ["box","circle","pulse"]), "duration_sec": prop("number", "Duration (0.5-15s)."), "clear": prop("boolean", "Clear annotations."),
-    ]),
-    toolSchema("lease", "Optional L3 short-TTL exclusive lease on an app, window, or foreground across multi-turn workflows (auto-expires and auto-releases on disconnect).", [
-        "action": prop("string", "Lease operation.", ["acquire", "renew", "release", "list"]),
-        "scope": prop("string", "Lease scope (default app, or window when window_id given).", ["app", "window", "foreground"]),
-        "app": prop("string", "Target app name or bundle ID."), "pid": prop("integer", "Target PID."), "window_id": prop("integer", "Target CGWindowID."),
-        "ttl_sec": prop("number", "Lease TTL in seconds (default 15, max 60)."), "wait_ms": prop("integer", "Max wait if another agent holds a conflicting lease (default 5000, max 30000)."),
-        "lease_id": prop("string", "Lease ID for renew or release."), "reason": prop("string", "Optional short workflow label."),
-    ], ["action"]),
-    toolSchema("status", "Inspect native engine capabilities, permissions, warm streams, broker/multi-agent concurrency state, abort flag, idle time, and cached AX nodes.", ["clear_abort": prop("boolean", "Clear abort flag.")]),
+let _toolSchemas: [Dict] = [
+  toolSchema("windows", "CGWindowList query returning window IDs, PIDs, apps, titles, bounds.", ["app": sp("s"), "include_all": sp("b")]),
+  toolSchema("capture", "Capture window/display; includes screenText by default.", [
+    "app": sp("s"), "window_id": sp("i"), "display": sp("i"), "format": sp("s", ["jpeg", "png"]), "quality": sp("n"), "scale": sp("n"),
+    "region": sp("o", nil, ["properties": ["x": sp("n"), "y": sp("n"), "width": sp("n"), "height": sp("n")]]),
+    "max_width": sp("i"), "skip_if_unchanged": sp("b"), "som": sp("b"), "som_max_nodes": sp("i"),
+    "text": sp("b"), "ocr": sp("b"), "ocr_only": sp("b"), "ocr_fast": sp("b"), "ocr_max": sp("i"), "save_path": sp("s"),
+  ]),
+  toolSchema("ax_tree", "Inspect sparse AXUIElement tree without stealing focus.", [
+    "app": sp("s"), "pid": sp("i"), "window_title": sp("s"), "query": sp("s"), "max_depth": sp("i"),
+    "max_nodes": sp("i"), "interactive_only": sp("b"), "verbose": sp("b"), "format": sp("s", ["json", "lines"]),
+  ]),
+  toolSchema("ax_action", "Zero-focus AXUIElement action with Confirm Gate.", [
+    "ref": sp("s"), "app": sp("s"), "pid": sp("i"), "window_title": sp("s"), "query": sp("s"), "role": sp("s"),
+    "action": sp("s", ["press", "set_value", "confirm", "show_menu", "focus", "raise"]),
+    "value": sp("s"), "confirmed": sp("b"), "observe": sp("b"), "observe_diff": sp("b"),
+  ], ["action"]),
+  toolSchema("bg_input", "Route clicks, scrolls, typing, or key chords to background PID.", [
+    "app": sp("s"), "pid": sp("i"), "window_id": sp("i"), "action": sp("s", ["click", "double_click", "right_click", "scroll", "type", "key"]),
+    "x": sp("n"), "y": sp("n"), "coord_space": sp("s", ["screen", "window"]), "text": sp("s"),
+    "key_mode": sp("s", ["auto", "scancode", "paste", "unicode"]), "keys": sp("s"), "delta_y": sp("i"), "delta_x": sp("i"),
+    "fallback_foreground": sp("b"), "observe": sp("b"), "observe_diff": sp("b"),
+  ], ["action"]),
+  toolSchema("batch", "Run Mini-DSL sequence or recipe in 1 round-trip.", [
+    "steps": sp("a", nil, ["items": ["type": "object", "required": ["tool"], "properties": [
+      "tool": sp("s", ["open_app", "wait_for_element", "wait_for_text", "wait_for_change", "click_text", "smart_click", "scroll_until", "if_element", "if_text", "click_template", "ax_action", "bg_input", "annotate", "sleep"]),
+      "args": sp("o"), "optional": sp("b"), "fallback": sp("o"),
+    ]]]),
+    "recipe": sp("s"), "params": sp("o"), "save_recipe": sp("s"), "save_only": sp("b"), "recipe_description": sp("s"),
+    "recipe_action": sp("s", ["list", "delete"]), "stop_on_error": sp("b"), "pause_on_mouse_move": sp("b"),
+    "action_speed": sp("s", ["slow", "balanced", "fast"]), "capture_after": sp("o"), "observe": sp("b"), "observe_diff": sp("b"),
+  ]),
+  toolSchema("annotate", "Draw non-intrusive HUD highlight without clicking.", [
+    "x": sp("n"), "y": sp("n"), "width": sp("n"), "height": sp("n"), "label": sp("s"),
+    "style": sp("s", ["box", "circle", "pulse"]), "duration_sec": sp("n"), "clear": sp("b"),
+  ]),
+  toolSchema("lease", "L3 exclusive lease on app, window, or foreground.", [
+    "action": sp("s", ["acquire", "renew", "release", "list"]), "scope": sp("s", ["app", "window", "foreground"]),
+    "app": sp("s"), "pid": sp("i"), "window_id": sp("i"), "ttl_sec": sp("n"), "wait_ms": sp("i"), "lease_id": sp("s"), "reason": sp("s"),
+  ], ["action"]),
+  toolSchema("status", "Inspect capabilities, permissions, warm streams, broker concurrency, abort flag, and cached AX nodes.", ["clear_abort": sp("b")]),
 ]
 
-// MARK: - Cursor StdioFramer & Unix Socket NDJSON Transport
-private enum WireStyle { case ndjson, contentLength }
-private let gSepCRLF = Data([13, 10, 13, 10]), gSepLF = Data([10, 10]), gMaxFrameBytes = 64 * 1024 * 1024
-private final class StdioFramer {
-    private let fd: Int32
-    private var buf = Data(), pos = 0, scanPos = 0, pendingBody: (start: Int, end: Int)? = nil, chunk = [UInt8](repeating: 0, count: 65536)
-    init(fd: Int32 = STDIN_FILENO) { self.fd = fd }
-    private func compact() {
-        if pos >= buf.count { buf.removeAll(keepingCapacity: true); pos = 0; scanPos = 0 }
-        else if pos > 65536 { buf.removeSubrange(0..<pos); scanPos = max(0, scanPos - pos); pos = 0 }
+enum WireStyle { case ndjson, contentLength }
+let gSepCRLF = Data([13, 10, 13, 10]), gSepLF = Data([10, 10]), gMaxFrameBytes = 64 * 1024 * 1024, gMaxHeaderBytes = 16384
+final class StdioFramer {
+  private let fd: Int32
+  private var buf = Data(), pos = 0, scanPos = 0, pendingBody: (start: Int, end: Int)? = nil, chunk = [UInt8](repeating: 0, count: 65536)
+  init(fd: Int32 = STDIN_FILENO) { self.fd = fd }
+  private func compact() {
+    if pos >= buf.count { buf.removeAll(keepingCapacity: true); (pos, scanPos) = (0, 0) }
+    else if pos > 65536 { buf.removeSubrange(0..<pos); (scanPos, pos) = (max(0, scanPos - pos), 0) }
+  }
+  private func pop(_ r: Range<Int>, advance: Int) -> Data {
+    let out = buf.subdata(in: r); (pos, scanPos, pendingBody) = (advance, advance, nil); compact(); return out
+  }
+  private func readChunk() -> Int {
+    var n: Int; repeat { n = Darwin.read(fd, &chunk, chunk.count) } while n < 0 && errno == EINTR
+    if n > 0 { buf.append(chunk, count: n) }
+    return n
+  }
+  func readLineData() -> Data? {
+    while true {
+      if let nl = buf[scanPos...].firstIndex(of: 10) {
+        let line = pop(pos..<nl, advance: nl + 1)
+        if !line.isEmpty { return line }
+        continue
+      }
+      scanPos = buf.count
+      if buf.count - pos > gMaxFrameBytes { return nil }
+      if readChunk() <= 0 {
+        guard pos < buf.count else { return nil }
+        let rem = Data(buf[pos...]); buf.removeAll(); (pos, scanPos) = (0, 0); return rem.isEmpty ? nil : rem
+      }
     }
-    private func isHeaderLine(_ slice: Data) -> Bool {
-        var saw = false
-        for b in slice { if b == 58 { return saw }; if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 { saw = true } else { return false } }
-        return false
+  }
+  private func isHeaderLine(_ slice: Data) -> Bool {
+    var saw = false
+    for b in slice {
+      if b == 58 { return saw }
+      if (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45 { saw = true } else { return false }
     }
-    func readNextMessage() -> (data: Data, style: WireStyle)? {
-        while true {
-            if let msg = tryPopFrame() { return msg }
-            var n: Int; repeat { n = Darwin.read(fd, &chunk, chunk.count) } while n < 0 && errno == EINTR
-            if n <= 0 {
-                if pos < buf.count { let rem = buf[pos...].drop(while: { $0 == 10 || $0 == 13 || $0 == 32 || $0 == 9 }); buf.removeAll(); pos = 0; scanPos = 0; if !rem.isEmpty { return (Data(rem), .ndjson) } }
-                return nil
-            }
-            buf.append(chunk, count: n)
-        }
+    return false
+  }
+  func readNextMessage() -> (data: Data, style: WireStyle)? {
+    while true {
+      if let msg = tryPopFrame() { return msg }
+      if readChunk() <= 0 {
+        guard pos < buf.count else { return nil }
+        let rem = buf[pos...].drop(while: { $0 == 10 || $0 == 13 || $0 == 32 || $0 == 9 })
+        buf.removeAll(); (pos, scanPos) = (0, 0); return rem.isEmpty ? nil : (Data(rem), .ndjson)
+      }
     }
-    private func tryPopFrame() -> (Data, WireStyle)? {
-        if let p = pendingBody { guard buf.count >= p.end else { return nil }; let b = buf.subdata(in: p.start..<p.end); pos = p.end; scanPos = p.end; pendingBody = nil; compact(); return (b, .contentLength) }
-        while pos < buf.count && (buf[pos] == 10 || buf[pos] == 13) { pos += 1 }
-        if scanPos < pos { scanPos = pos }
-        guard let nl = buf[scanPos...].firstIndex(of: 10) else { scanPos = buf.count; return nil }
-        if isHeaderLine(buf[pos..<nl]) {
-            let rC = buf.range(of: gSepCRLF, in: pos..<buf.count), rL = buf.range(of: gSepLF, in: pos..<buf.count)
-            guard let s = (rC != nil && rL != nil) ? (rC!.lowerBound <= rL!.lowerBound ? rC : rL) : (rC ?? rL) else { return nil }
-            var clen = -1
-            for line in (String(data: buf[pos..<s.lowerBound], encoding: .utf8) ?? "").components(separatedBy: .newlines) where line.lowercased().hasPrefix("content-length:") {
-                clen = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? -1
-            }
-            if clen < 0 || clen > gMaxFrameBytes { pos = s.upperBound; scanPos = pos; compact(); return tryPopFrame() }
-            let end = s.upperBound + clen
-            if buf.count >= end { let b = buf.subdata(in: s.upperBound..<end); pos = end; scanPos = end; compact(); return (b, .contentLength) }
-            pendingBody = (s.upperBound, end); return nil
-        }
-        let line = buf[pos..<nl].drop(while: { $0 == 32 || $0 == 9 || $0 == 13 }); pos = nl + 1; scanPos = pos; compact()
-        return line.isEmpty ? tryPopFrame() : (Data(line), .ndjson)
-    }
-}
-private final class SocketLineReader {
-    private let fd: Int32; private var buf = Data(), pos = 0, scanPos = 0, chunk = [UInt8](repeating: 0, count: 65536)
-    init(fd: Int32) { self.fd = fd }
-    func readLineData() -> Data? {
-        while true {
-            if let nl = buf[scanPos...].firstIndex(of: 10) {
-                let line = buf[pos..<nl]; pos = nl + 1; scanPos = pos
-                if pos >= buf.count { buf.removeAll(keepingCapacity: true); pos = 0; scanPos = 0 }
-                else if pos > 65536 { buf.removeSubrange(0..<pos); scanPos = max(0, scanPos - pos); pos = 0 }
-                if !line.isEmpty { return Data(line) }
-                continue
-            }
-            scanPos = buf.count
-            if buf.count - pos > gMaxFrameBytes { return nil }
-            var n: Int; repeat { n = Darwin.read(fd, &chunk, chunk.count) } while n < 0 && errno == EINTR
-            if n <= 0 {
-                if pos < buf.count { let rem = Data(buf[pos...]); buf.removeAll(); pos = 0; scanPos = 0; return rem.isEmpty ? nil : rem }
-                return nil
-            }
-            buf.append(chunk, count: n)
-        }
-    }
-}
-@discardableResult
-private func writeAllFd(_ fd: Int32, _ data: Data) -> Bool {
-    return data.withUnsafeBytes { ptr in
-        guard let base = ptr.baseAddress else { return true }; var w = 0
-        while w < data.count {
-            let n = Darwin.write(fd, base.advanced(by: w), data.count - w)
-            if n < 0 { if errno == EINTR { continue }; return false }
-            if n == 0 { return false }
-            w += n
-        }
-        return true
-    }
-}
-private func writeAll(_ data: Data) { _ = writeAllFd(STDOUT_FILENO, data) }
-@discardableResult
-private func writeMessage(_ obj: [String: Any], style: WireStyle, fd: Int32 = STDOUT_FILENO) -> Bool {
-    guard let body = try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes]) else { return false }
-    return writeFrame(body, style: style, fd: fd)
-}
-
-@discardableResult
-private func writeFrame(_ body: Data, style: WireStyle, fd: Int32) -> Bool {
-    if style == .contentLength { return writeAllFd(fd, Data("Content-Length: \(body.count)\r\n\r\n".utf8)) && writeAllFd(fd, body) }
-    return writeAllFd(fd, body) && writeAllFd(fd, Data([10]))
-}
-
-private func buildRpcResponse(_ msg: [String: Any], ctx: ClientContext, shutdownHook: (() -> Void)? = nil) -> [String: Any]? {
-    let method = msg["method"] as? String ?? ""
-    guard let idVal = msg["id"], !(idVal is NSNull) else { return nil }
-    let params = msg["params"] as? [String: Any] ?? [:]
-    switch method {
-    case "initialize":
-        if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess() { Task.detached(priority: .utility) { _ = try? await buildSCFilter(windowId: nil, displayIndex: 1, scale: 1.0) } }
-        return ["jsonrpc": "2.0", "id": idVal, "result": [
-            "protocolVersion": (params["protocolVersion"] as? String) ?? "2024-11-05",
-            "capabilities": ["tools": [:]], "serverInfo": ["name": "mac-control-native", "version": "2.3.0"],
-            "instructions": "Every model turn costs seconds, every local step milliseconds. Plan several steps and send them as one batch. Action replies already show the resulting UI (tree / screenText with coordinates): continue from them instead of taking another screenshot or opening the image file. Multiple agents share one broker safely (L0 parallel reads, L1 per-app FIFO locks, L2 foreground micro-transactions); use lease() only when holding exclusive multi-turn control of a shared app."
-        ]]
-    case "ping": return ["jsonrpc": "2.0", "id": idVal, "result": [:]]
-    case "tools/list": return ["jsonrpc": "2.0", "id": idVal, "result": ["tools": _toolSchemas]]
-    case "tools/call":
-        let r = executeTool(name: params.str("name") ?? "", args: params["arguments"] as? [String: Any] ?? [:], ctx: ctx)
-        return ["jsonrpc": "2.0", "id": idVal, "result": ["content": r.content, "isError": r.isError]]
-    case "broker/status":
-        let m = gCoordinator.brokerMetrics()
-        return ["jsonrpc": "2.0", "id": idVal, "result": [
-            "ok": true, "brokerPid": Int(getpid()), "binSig": gBinarySignature, "clientId": ctx.clientId,
-            "connectedClients": m.connectedClients, "activeMutatingOps": m.activeMutatingOps,
-            "activeForeground": m.activeForeground, "foregroundQueueDepth": m.fgQueueDepth,
-            "activeLeases": m.activeLeases, "activePidLocks": m.activePidLocks,
-            "foregroundHandoffCount": m.fgHandoffCount, "lastAgentInputAgeMs": m.lastAgentInputAgeMs,
-        ]]
-    case "broker/record_input":
-        gCoordinator.recordAgentInput()
-        return ["jsonrpc": "2.0", "id": idVal, "result": ["ok": true]]
-    case "broker/fg_acquire":
-        let waitMs = min(30000, max(0, params.int("wait_ms") ?? ctx.lockTimeoutMs))
-        let restoreApp = params.bool("restore_app", false), restoreCursor = params.bool("restore_cursor", false)
-        let skipYield = params.bool("skip_yield", false)
-        if let blocked = gCoordinator.waitForNoConflictingLease(clientId: ctx.clientId, needsForeground: true, pids: [], windowId: nil, waitMs: waitMs) {
-            var res = blocked.info; if let e = blocked.error { res["error"] = e }
-            return ["jsonrpc": "2.0", "id": idVal, "result": res]
-        }
-        let fg = gCoordinator.acquireForeground(clientId: ctx.clientId, ctx: ctx, restoreApp: restoreApp, restoreCursor: restoreCursor, waitMs: waitMs, skipYield: skipYield)
-        if let err = fg.error {
-            var res = err.info; if let e = err.error { res["error"] = e }
-            return ["jsonrpc": "2.0", "id": idVal, "result": res]
-        }
-        gCoordinator.beginMutatingOp(clientId: ctx.clientId)
-        return ["jsonrpc": "2.0", "id": idVal, "result": ["ok": true, "token": fg.token ?? "", "handedOff": fg.handedOff]]
-    case "broker/fg_release":
-        let released = gCoordinator.releaseForeground(clientId: ctx.clientId, token: params.str("token"), restoreOnEmpty: params.bool("restore_on_empty", false))
-        if released { gCoordinator.endMutatingOp(clientId: ctx.clientId) }
-        return ["jsonrpc": "2.0", "id": idVal, "result": ["ok": true, "released": released]]
-    case "broker/shutdown":
-        let m = gCoordinator.brokerMetrics()
-        if params.bool("force") || (m.connectedClients <= 1 && m.activeLeases == 0 && m.activeMutatingOps == 0 && !m.activeForeground) {
-            DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05) { shutdownHook?() }
-            return ["jsonrpc": "2.0", "id": idVal, "result": ["ok": true, "stopping": true]]
-        }
-        return ["jsonrpc": "2.0", "id": idVal, "result": ["ok": false, "stopping": false, "connectedClients": m.connectedClients, "activeLeases": m.activeLeases, "activeMutatingOps": m.activeMutatingOps, "activeForeground": m.activeForeground]]
-    default:
-        return ["jsonrpc": "2.0", "id": idVal, "error": ["code": -32601, "message": "Method not found: \(method)"]]
-    }
-}
-
-// MARK: - Persistent Broker Daemon & Thin MCP Client Shim
-private func connectUnixStream(_ path: String) -> (fd: Int32, err: Int32) {
-    let fd = socket(AF_UNIX, SOCK_STREAM, 0); guard fd >= 0 else { return (-1, errno) }
-    var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX); let cs = path.utf8CString
-    guard cs.count <= MemoryLayout.size(ofValue: addr.sun_path) else { close(fd); return (-1, ENAMETOOLONG) }
-    withUnsafeMutableBytes(of: &addr.sun_path) { d in cs.withUnsafeBytes { d.copyMemory(from: $0) } }
-    let rc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-    if rc == 0 { return (fd, 0) }
-    let e = errno; close(fd); return (-1, e)
-}
-
-private func runBrokerServer() -> Never {
-    gIsBrokerDaemon = true; ensureCacheDirReady()
-    let lockFd = open(gBrokerLockPath, O_WRONLY | O_CREAT, 0o600)
-    guard lockFd >= 0, flock(lockFd, LOCK_EX | LOCK_NB) == 0 else { exit(0) }
-    chmod(gBrokerLockPath, 0o600)
-
-    unlink(gBrokerSocketPath)
-    let srvFd = socket(AF_UNIX, SOCK_STREAM, 0); guard srvFd >= 0 else { exit(1) }
-    var addr = sockaddr_un(); addr.sun_family = sa_family_t(AF_UNIX); let cs = gBrokerSocketPath.utf8CString
-    guard cs.count <= MemoryLayout.size(ofValue: addr.sun_path) else { close(srvFd); exit(1) }
-    withUnsafeMutableBytes(of: &addr.sun_path) { d in cs.withUnsafeBytes { d.copyMemory(from: $0) } }
-    let oldMask = umask(0o077)
-    let bindRc = withUnsafePointer(to: &addr) { $0.withMemoryRebound(to: sockaddr.self, capacity: 1) { Darwin.bind(srvFd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) } }
-    umask(oldMask)
-    guard bindRc == 0, Darwin.listen(srvFd, 64) == 0 else { close(srvFd); exit(1) }
-    chmod(gBrokerSocketPath, 0o600)
-
-    let pidStr = "\(getpid())\n"; try? pidStr.write(toFile: gBrokerPidPath, atomically: true, encoding: .utf8); chmod(gBrokerPidPath, 0o600)
-    let meta = jsonString(["pid": Int(getpid()), "binSig": gBinarySignature, "socketPath": gBrokerSocketPath, "startedAt": Int(Date().timeIntervalSince1970)]) + "\n"
-    try? meta.write(toFile: gBrokerMetaPath, atomically: true, encoding: .utf8); chmod(gBrokerMetaPath, 0o600)
-
-    let shutdownLock = NSLock(); var shuttingDown = false
-    let cleanupAndExit: () -> Void = {
-        shutdownLock.lock(); if shuttingDown { shutdownLock.unlock(); return }; shuttingDown = true; shutdownLock.unlock()
-        unlink(gBrokerSocketPath); unlink(gBrokerPidPath); unlink(gBrokerMetaPath)
-        close(srvFd); close(lockFd)
-        if #available(macOS 14.0, *) { WarmStreamManager.shared.stopActiveStream() }
-        _exit(0)
-    }
-
-    let ctrlQueue = DispatchQueue(label: "mac-control.broker.control", qos: .userInteractive)
-    signal(SIGTERM, SIG_IGN); signal(SIGINT, SIG_IGN)
-    let sigTerm = DispatchSource.makeSignalSource(signal: SIGTERM, queue: ctrlQueue)
-    sigTerm.setEventHandler(handler: cleanupAndExit); sigTerm.resume()
-    let sigInt = DispatchSource.makeSignalSource(signal: SIGINT, queue: ctrlQueue)
-    sigInt.setEventHandler(handler: cleanupAndExit); sigInt.resume()
-
-    let idleSec = max(1.0, Double(envStr("MAC_CONTROL_BROKER_IDLE_SEC") ?? "") ?? 300.0)
-    let watchdog = DispatchSource.makeTimerSource(queue: ctrlQueue)
-    watchdog.schedule(deadline: .now() + 1.0, repeating: 1.0)
-    watchdog.setEventHandler {
-        let m = gCoordinator.brokerMetrics()
-        if m.connectedClients == 0 && m.activeLeases == 0 {
-            if access(gBrokerSocketPath, F_OK) != 0 || m.idleForSec >= idleSec { cleanupAndExit() }
-        }
-    }
-    watchdog.resume()
-    gBrokerSources = [sigTerm, sigInt, watchdog]
-
-    if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess() {
-        Task.detached(priority: .utility) { _ = try? await buildSCFilter(windowId: nil, displayIndex: 1, scale: 1.0) }
-    }
-
-    gMainQueueRunning = true
-    DispatchQueue(label: "mac-control.broker.accept", qos: .userInteractive).async {
-        var clientSeq: UInt64 = 0
-        while true {
-            let cfd = Darwin.accept(srvFd, nil, nil)
-            if cfd < 0 { if errno == EINTR { continue }; break }
-            var noSigPipe: Int32 = 1; setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-            clientSeq &+= 1; let defaultCid = "c-\(clientSeq)"
-            DispatchQueue.global(qos: .userInitiated).async {
-                var ctx = ClientContext.fromProcessEnv(clientId: defaultCid)
-                var registered = false
-                let reader = SocketLineReader(fd: cfd)
-                defer {
-                    if registered { gCoordinator.unregisterClient(ctx.clientId) }
-                    close(cfd)
-                }
-                while let line = reader.readLineData() {
-                    autoreleasepool {
-                        guard let obj = parseJSONObject(line) else { return }
-                        let method = obj["method"] as? String ?? ""
-                        if method == "broker/hello" {
-                            if registered { gCoordinator.unregisterClient(ctx.clientId) }
-                            let params = obj["params"] as? [String: Any] ?? [:]
-                            ctx = ClientContext.fromHello(params, fallbackClientId: defaultCid)
-                            gCoordinator.registerClient(ctx); registered = true
-                            let m = gCoordinator.brokerMetrics()
-                            if let idVal = obj["id"] {
-                                writeMessage(["jsonrpc": "2.0", "id": idVal, "result": [
-                                    "ok": true, "clientId": ctx.clientId, "brokerPid": Int(getpid()), "binSig": gBinarySignature,
-                                    "connectedClients": m.connectedClients, "activeLeases": m.activeLeases,
-                                    "activeMutatingOps": m.activeMutatingOps, "activeForeground": m.activeForeground
-                                ]], style: .ndjson, fd: cfd)
-                            }
-                            return
-                        }
-                        if !registered { gCoordinator.registerClient(ctx); registered = true }
-                        if let resp = buildRpcResponse(obj, ctx: ctx, shutdownHook: cleanupAndExit) {
-                            writeMessage(resp, style: .ndjson, fd: cfd)
-                        }
-                    }
-                }
-            }
-        }
-        cleanupAndExit()
-    }
-    dispatchMain()
-}
-
-private func spawnBrokerDetached() {
-    ensureCacheDirReady()
-    let exePath = CommandLine.arguments.first ?? "\(gCacheDir)/MacControlEngine"
-    let p = Process(); p.executableURL = URL(fileURLWithPath: exePath); p.arguments = ["--broker"]
-    p.standardInput = FileHandle.nullDevice; p.standardOutput = FileHandle.nullDevice; p.standardError = FileHandle.nullDevice
-    var env: [String: String] = [:]
-    for k in ["HOME", "PATH", "USER", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "MAC_CONTROL_SCRIPTS_DIR", "MAC_CONTROL_BIN_HASH", "MAC_CONTROL_BROKER_IDLE_SEC"] {
-        if let v = ProcessInfo.processInfo.environment[k] { env[k] = v }
-    }
-    p.environment = env
-    try? p.run()
-}
-
-private func connectOrStartBroker() -> Int32? {
-    let first = connectUnixStream(gBrokerSocketPath)
-    if first.fd >= 0 { return first.fd }
-    if first.err == EPERM || first.err == EACCES { return nil } // Sandbox denies AF_UNIX connect -> silent standalone fallback
-
-    ensureCacheDirReady()
-    let slFd = open(gBrokerStartLockPath, O_WRONLY | O_CREAT, 0o600)
-    if slFd >= 0 { _ = flock(slFd, LOCK_EX) }
-    defer { if slFd >= 0 { _ = flock(slFd, LOCK_UN); close(slFd) } }
-
-    let second = connectUnixStream(gBrokerSocketPath)
-    if second.fd >= 0 { return second.fd }
-    if second.err == EPERM || second.err == EACCES { return nil }
-
-    spawnBrokerDetached()
-    let dl = CFAbsoluteTimeGetCurrent() + 2.0; var delay = 0.008
-    while CFAbsoluteTimeGetCurrent() < dl {
-        let attempt = connectUnixStream(gBrokerSocketPath)
-        if attempt.fd >= 0 { return attempt.fd }
-        if attempt.err == EPERM || attempt.err == EACCES { return nil }
-        Thread.sleep(forTimeInterval: delay); delay = min(0.04, delay * 1.5)
-    }
-    return nil
-}
-
-private func idKey(_ idVal: Any?) -> String? {
-    guard let v = idVal, !(v is NSNull) else { return nil }
-    if let s = v as? String { return "s:\(s)" }
-    if let n = v as? NSNumber { return "n:\(n.stringValue)" }
-    return nil
-}
-
-private let gIdKeyPat = Data([34, 105, 100, 34]) // "id"
-private func fastExtractReplyIdKey(_ data: Data) -> String? {
-    guard data.count > 8192, data.startIndex == 0, data.first == 123, data.last == 125 else { return nil }
-    func scanRange(_ range: Range<Int>) -> String? {
-        var pos = range.lowerBound
-        while pos < range.upperBound, let hit = data.range(of: gIdKeyPat, in: pos..<range.upperBound) {
-            pos = hit.upperBound
-            var prev = hit.lowerBound - 1
-            while prev >= range.lowerBound && (data[prev] == 32 || data[prev] == 9 || data[prev] == 10 || data[prev] == 13) { prev -= 1 }
-            guard prev >= range.lowerBound && (data[prev] == 123 || data[prev] == 44) else { continue }
-            var i = hit.upperBound
-            while i < range.upperBound && (data[i] == 32 || data[i] == 9 || data[i] == 10 || data[i] == 13) { i += 1 }
-            guard i < range.upperBound && data[i] == 58 else { continue }
-            i += 1
-            while i < range.upperBound && (data[i] == 32 || data[i] == 9 || data[i] == 10 || data[i] == 13) { i += 1 }
-            guard i < range.upperBound else { return nil }
-            if data[i] == 34 {
-                let start = i + 1
-                var j = start
-                while j < range.upperBound && data[j] != 34 {
-                    if data[j] == 92 { return nil }
-                    j += 1
-                }
-                guard j < range.upperBound, let s = String(data: data[start..<j], encoding: .utf8) else { return nil }
-                return "s:\(s)"
-            } else if data[i] == 45 || (data[i] >= 48 && data[i] <= 57) {
-                let start = i
-                if data[i] == 45 { i += 1 }
-                let digStart = i
-                while i < range.upperBound && data[i] >= 48 && data[i] <= 57 { i += 1 }
-                guard i > digStart, i < range.upperBound else { return nil }
-                let term = data[i]
-                if term == 44 || term == 125 || term == 32 || term == 9 || term == 10 || term == 13 {
-                    guard let numStr = String(data: data[start..<i], encoding: .utf8) else { return nil }
-                    return "n:\(numStr)"
-                }
-                return nil
-            }
-            return nil
-        }
+  }
+  private func tryPopFrame() -> (Data, WireStyle)? {
+    if let p = pendingBody { return buf.count >= p.end ? (pop(p.start..<p.end, advance: p.end), .contentLength) : nil }
+    while pos < buf.count && (buf[pos] == 10 || buf[pos] == 13) { pos += 1 }
+    if scanPos < pos { scanPos = pos }
+    guard let nl = buf[scanPos...].firstIndex(of: 10) else { scanPos = buf.count; return nil }
+    if isHeaderLine(buf[pos..<nl]) {
+      let lim = min(buf.count, pos + gMaxHeaderBytes + 4), rC = buf.range(of: gSepCRLF, in: pos..<lim), rL = buf.range(of: gSepLF, in: pos..<lim)
+      guard let s = (rC != nil && rL != nil) ? (rC!.lowerBound <= rL!.lowerBound ? rC : rL) : (rC ?? rL) else {
+        if buf.count - pos > gMaxHeaderBytes { buf.removeAll(); (pos, scanPos) = (0, 0) }
         return nil
+      }
+      var clen = -1
+      for line in (String(data: buf[pos..<s.lowerBound], encoding: .utf8) ?? "").components(separatedBy: .newlines) where line.lowercased().hasPrefix("content-length:") {
+        clen = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? -1
+      }
+      if clen < 0 || clen > gMaxFrameBytes { (pos, scanPos) = (s.upperBound, s.upperBound); compact(); return tryPopFrame() }
+      let end = s.upperBound + clen
+      if buf.count >= end { return (pop(s.upperBound..<end, advance: end), .contentLength) }
+      pendingBody = (s.upperBound, end); return nil
     }
-    return scanRange(0..<min(4096, data.count)) ?? scanRange(max(0, data.count - 4096)..<data.count)
+    let line = pop(pos..<nl, advance: nl + 1).drop(while: { $0 == 32 || $0 == 9 || $0 == 13 })
+    return line.isEmpty ? tryPopFrame() : (Data(line), .ndjson)
+  }
 }
-
-private func performBrokerHello(fd: Int32, reader: SocketLineReader, clientId: String) -> [String: Any]? {
-    let hello: [String: Any] = ["jsonrpc": "2.0", "id": "_hello", "method": "broker/hello", "params": [
-        "clientId": clientId, "pid": Int(getpid()), "binSig": gBinarySignature, "env": ClientContext.processEnvDict()
-    ]]
-    writeMessage(hello, style: .ndjson, fd: fd)
-    guard let line = reader.readLineData(), let resp = parseJSONObject(line) else { return nil }
-    return resp["result"] as? [String: Any]
-}
-
-private func openBrokerSession(clientId: String, allowRecycle: Bool) -> (fd: Int32, reader: SocketLineReader)? {
-    guard var fd = connectOrStartBroker() else { return nil }
-    var noSigPipe: Int32 = 1; setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-    var reader = SocketLineReader(fd: fd)
-    guard let ack = performBrokerHello(fd: fd, reader: reader, clientId: clientId) else { close(fd); return nil }
-
-    // Transparently recycle an idle broker after binary rebuild, waiting deterministically for old broker EOF
-    if allowRecycle, let runningSig = ack.str("binSig"), runningSig != gBinarySignature,
-       (ack.int("connectedClients") ?? 2) <= 1, (ack.int("activeLeases") ?? 1) == 0,
-       (ack.int("activeMutatingOps") ?? 1) == 0, !ack.bool("activeForeground") {
-        writeMessage(["jsonrpc": "2.0", "id": "_shut", "method": "broker/shutdown", "params": [:]], style: .ndjson, fd: fd)
-        let shutRes = reader.readLineData().flatMap { parseJSONObject($0)?["result"] as? [String: Any] }
-        if shutRes?.bool("stopping") == true {
-            var tv = timeval(tv_sec: 1, tv_usec: 0)
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            while reader.readLineData() != nil {} // Wait until old broker actually closes & unlinks broker.sock
-            close(fd)
-            guard let fd2 = connectOrStartBroker() else { return nil }
-            setsockopt(fd2, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-            let reader2 = SocketLineReader(fd: fd2)
-            guard performBrokerHello(fd: fd2, reader: reader2, clientId: clientId) != nil else { close(fd2); return nil }
-            fd = fd2; reader = reader2
-        }
-    }
-    return (fd, reader)
-}
-
-private func runThinClientOrFallback() -> Bool {
-    let cid = envStr("MAC_CONTROL_AGENT_ID").map { "\($0)-\(getpid())" } ?? "cli-\(getpid())-\(String(UUID().uuidString.prefix(6)).lowercased())"
-    guard let initial = openBrokerSession(clientId: cid, allowRecycle: true) else { return false }
-
-    let stateLock = NSLock(), stdoutLock = NSLock()
-    var curFd: Int32 = initial.fd, brokerAlive = true, stdinClosed = false
-    var curDoneSem = DispatchSemaphore(value: 0)
-    var inFlight: [String: (id: Any, style: WireStyle, written: Bool)] = [:], lastStyle: WireStyle = .ndjson
-
-    func emitStdout(_ obj: [String: Any], style: WireStyle) {
-        stdoutLock.lock(); writeMessage(obj, style: style, fd: STDOUT_FILENO); stdoutLock.unlock()
-    }
-
-    func launchReader(fd: Int32, reader: SocketLineReader, doneSem: DispatchSemaphore) {
-        DispatchQueue.global(qos: .userInteractive).async {
-            while let line = reader.readLineData() {
-                autoreleasepool {
-                    let k: String?
-                    if let fastK = fastExtractReplyIdKey(line) {
-                        k = fastK
-                    } else {
-                        guard let obj = parseJSONObject(line) else { return }
-                        k = idKey(obj["id"])
-                    }
-                    stateLock.lock(); let st = k.flatMap { inFlight.removeValue(forKey: $0)?.style } ?? lastStyle; stateLock.unlock()
-                    // The broker already serialized the response, including any base64 image.
-                    stdoutLock.lock()
-                    defer { stdoutLock.unlock() }
-                    writeFrame(line, style: st, fd: STDOUT_FILENO)
-                }
-            }
-            var orphaned: [(id: Any, style: WireStyle)] = []
-            stateLock.lock()
-            if curFd == fd {
-                brokerAlive = false
-                if !stdinClosed {
-                    for (k, v) in inFlight where v.written {
-                        orphaned.append((v.id, v.style)); inFlight.removeValue(forKey: k)
-                    }
-                }
-            }
-            stateLock.unlock()
-            for item in orphaned {
-                emitStdout(["jsonrpc": "2.0", "id": item.id, "error": ["code": -32000, "message": "Broker disconnected mid-request; retry will auto-reconnect"]], style: item.style)
-            }
-            doneSem.signal()
-        }
-    }
-
-    launchReader(fd: initial.fd, reader: initial.reader, doneSem: curDoneSem)
-
-    func ensureBrokerFd() -> Int32? {
-        stateLock.lock()
-        if brokerAlive && curFd >= 0 { let f = curFd; stateLock.unlock(); return f }
-        let oldFd = curFd, oldSem = curDoneSem
-        curFd = -1
-        stateLock.unlock()
-        if oldFd >= 0 { Darwin.shutdown(oldFd, SHUT_RDWR); oldSem.wait(); close(oldFd) }
-        guard let next = openBrokerSession(clientId: cid, allowRecycle: false) else { return nil }
-        let nextSem = DispatchSemaphore(value: 0)
-        stateLock.lock(); curFd = next.fd; curDoneSem = nextSem; brokerAlive = true; stateLock.unlock()
-        launchReader(fd: next.fd, reader: next.reader, doneSem: nextSem)
-        return next.fd
-    }
-
-    let framer = StdioFramer()
-    while let frame = framer.readNextMessage() {
-        autoreleasepool {
-            guard let obj = parseJSONObject(frame.data) else { return }
-            let k = idKey(obj["id"])
-            var sent = false
-            for attempt in 0..<2 {
-                guard let fd = ensureBrokerFd() else { break }
-                stateLock.lock()
-                lastStyle = frame.style
-                if let key = k, let rawId = obj["id"] { inFlight[key] = (rawId, frame.style, false) }
-                stateLock.unlock()
-                let wrote = writeMessage(obj, style: .ndjson, fd: fd)
-                stateLock.lock()
-                if wrote {
-                    if let key = k {
-                        if var entry = inFlight[key] {
-                            if curFd == fd && brokerAlive {
-                                entry.written = true; inFlight[key] = entry; sent = true
-                            } else {
-                                inFlight.removeValue(forKey: key) // reader hit EOF before answering; retry on fresh broker
-                            }
-                        } else {
-                            sent = true // already answered by reader before lock acquired
-                        }
-                    } else {
-                        sent = true
-                    }
-                } else {
-                    if let key = k { inFlight.removeValue(forKey: key) }
-                    if curFd == fd { brokerAlive = false }
-                }
-                stateLock.unlock()
-                if sent || attempt == 1 { break }
-            }
-            if !sent, let rawId = obj["id"], !(rawId is NSNull) {
-                emitStdout(["jsonrpc": "2.0", "id": rawId, "error": ["code": -32000, "message": "Broker unavailable and reconnect failed"]], style: frame.style)
-            }
-        }
-    }
-
-    stateLock.lock(); stdinClosed = true; let finalFd = curFd; let finalSem = curDoneSem; curFd = -1; stateLock.unlock()
-    if finalFd >= 0 {
-        Darwin.shutdown(finalFd, SHUT_WR)
-        finalSem.wait()
-        close(finalFd)
+@discardableResult
+func writeAllFd(_ fd: Int32, _ data: Data) -> Bool {
+  data.withUnsafeBytes { ptr in
+    guard let base = ptr.baseAddress else { return true }
+    var w = 0
+    while w < data.count {
+      let n = Darwin.write(fd, base.advanced(by: w), data.count - w)
+      if n < 0 { if errno == EINTR { continue }; return false }
+      if n == 0 { return false }
+      w += n
     }
     return true
+  }
+}
+@discardableResult
+func writeFrame(_ body: Data, style: WireStyle, fd: Int32 = STDOUT_FILENO) -> Bool {
+  style == .contentLength ? (writeAllFd(fd, Data("Content-Length: \(body.count)\r\n\r\n".utf8)) && writeAllFd(fd, body)) : (writeAllFd(fd, body) && writeAllFd(fd, Data([10])))
+}
+@discardableResult
+func writeMessage(_ obj: Dict, style: WireStyle, fd: Int32 = STDOUT_FILENO) -> Bool {
+  (try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes])).map { writeFrame($0, style: style, fd: fd) } ?? false
+}
+func buildRpcResponse(_ msg: Dict, ctx: ClientContext, shutdownHook: (() -> Void)? = nil) -> Dict? {
+  let method = msg.s("method") ?? ""
+  guard let idVal = msg["id"], !(idVal is NSNull) else { return nil }
+  let params = msg.dict("params") ?? [:], ok: (Dict) -> Dict = { ["jsonrpc": "2.0", "id": idVal, "result": $0] }
+  switch method {
+  case "initialize":
+    if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess() { Task.detached(priority: .utility) { _ = try? await SCFilters.build(CapTarget(rec: nil, wid: nil, disp: 1, reg: nil), scale: 1.0) } }
+    return ok(["protocolVersion": params.s("protocolVersion") ?? "2024-11-05", "capabilities": ["tools": [:]], "serverInfo": ["name": "mac-control-native", "version": "2.3.0"], "instructions": "Batch steps together; replies include UI state. Broker coordinates multi-agent L0/L1/L2/L3 access."])
+  case "ping": return ok([:])
+  case "tools/list": return ok(["tools": _toolSchemas])
+  case "tools/call":
+    let r = executeTool(name: params.str("name") ?? "", args: params.dict("arguments") ?? [:], ctx: ctx)
+    return ok(["content": r.content, "isError": r.isError])
+  case "broker/status": return ok(gCoordinator.metricsDict(clientId: ctx.clientId, extra: ["binSig": gBinarySignature]))
+  case "broker/record_input": gCoordinator.recordAgentInput(); return ok(["ok": true])
+  case "broker/fg_acquire":
+    let waitMs = params.clamp("wait_ms", 0, 30000, ctx.lockTimeoutMs)
+    if let b = gCoordinator.waitForNoConflictingLease(clientId: ctx.clientId, needsForeground: true, pids: [], windowId: nil, waitMs: waitMs) { return ok(merge(b.info, ["error": b.error])) }
+    let fg = gCoordinator.acquireForeground(clientId: ctx.clientId, ctx: ctx, restoreApp: params.bool("restore_app"), restoreCursor: params.bool("restore_cursor"), waitMs: waitMs, skipYield: params.bool("skip_yield"))
+    if let err = fg.error { return ok(merge(err.info, ["error": err.error])) }
+    gCoordinator.mutating(ctx.clientId, 1)
+    return ok(["ok": true, "token": fg.token ?? "", "handedOff": fg.handedOff])
+  case "broker/fg_release":
+    let rel = gCoordinator.releaseForeground(clientId: ctx.clientId, token: params.str("token"), restoreOnEmpty: params.bool("restore_on_empty"))
+    if rel { gCoordinator.mutating(ctx.clientId, -1) }
+    return ok(["ok": true, "released": rel])
+  case "broker/shutdown":
+    let m = gCoordinator.brokerMetrics()
+    if params.bool("force") || (m.clients <= 1 && m.leases == 0 && m.mutOps == 0 && !m.activeFg) {
+      DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.05) { shutdownHook?() }
+      return ok(["ok": true, "stopping": true])
+    }
+    return ok(["ok": false, "stopping": false, "connectedClients": m.clients, "activeLeases": m.leases, "activeMutatingOps": m.mutOps, "activeForeground": m.activeFg])
+  default: return ["jsonrpc": "2.0", "id": idVal, "error": ["code": -32601, "message": "Method not found: \(method)"]]
+  }
 }
 
-// MARK: - Entrypoint
+func idKey(_ idVal: Any?) -> String? {
+  guard let v = idVal, !(v is NSNull) else { return nil }
+  return (v as? String).map { "s:\($0)" } ?? (v as? NSNumber).map { "n:\($0.stringValue)" }
+}
+func fastExtractReplyIdKey(_ data: Data) -> String? {
+  guard data.count > 8192, data.startIndex == 0, data.first == 123, data.last == 125 else { return nil }
+  return data.withUnsafeBytes { raw -> String? in
+    guard let base = raw.baseAddress else { return nil }
+    let p = UnsafeBufferPointer(start: base.assumingMemoryBound(to: UInt8.self), count: raw.count), n = p.count
+    @inline(__always) func skipWS(_ i: inout Int) { while i < n && (p[i] == 32 || p[i] == 9 || p[i] == 10 || p[i] == 13) { i += 1 } }
+    @inline(__always) func scanStr(_ i: inout Int) -> (start: Int, end: Int, esc: Bool)? {
+      let s = i; i += 1; var esc = false
+      while i < n {
+        if p[i] == 34 { let e = i; i += 1; return (s, e, esc) }
+        if p[i] == 92 { (esc, i) = (true, i + 2); continue }
+        i += 1
+      }
+      return nil
+    }
+    func skipVal(_ i: inout Int) -> Bool {
+      guard i < n else { return false }
+      if p[i] == 34 { return scanStr(&i) != nil }
+      if p[i] == 123 || p[i] == 91 {
+        var depth = 1; i += 1
+        while i < n && depth > 0 {
+          if p[i] == 34 { guard scanStr(&i) != nil else { return false } }
+          else { depth += (p[i] == 123 || p[i] == 91) ? 1 : ((p[i] == 125 || p[i] == 93) ? -1 : 0); i += 1 }
+        }
+        return depth == 0
+      }
+      while i < n && p[i] != 44 && p[i] != 125 && p[i] != 93 && p[i] != 32 && p[i] != 9 && p[i] != 10 && p[i] != 13 { i += 1 }
+      return true
+    }
+    var i = 1
+    while true {
+      skipWS(&i)
+      guard i < n, p[i] != 125, p[i] == 34, let k = scanStr(&i), !k.esc else { return nil }
+      let isId = (k.end - (k.start + 1) == 2 && p[k.start + 1] == 105 && p[k.start + 2] == 100)
+      skipWS(&i); guard i < n && p[i] == 58 else { return nil }; i += 1; skipWS(&i); guard i < n else { return nil }
+      if isId {
+        if p[i] == 34 {
+          guard let sv = scanStr(&i) else { return nil }
+          return !sv.esc ? String(data: data[(sv.start + 1)..<sv.end], encoding: .utf8).map { "s:\($0)" } : ((try? JSONSerialization.jsonObject(with: data[sv.start...sv.end], options: [.fragmentsAllowed])) as? String).map { "s:\($0)" }
+        }
+        guard p[i] == 45 || (p[i] >= 48 && p[i] <= 57) else { return nil }
+        let vStart = i; if p[i] == 45 { i += 1 }; let dStart = i
+        while i < n && p[i] >= 48 && p[i] <= 57 { i += 1 }
+        guard i > dStart else { return nil }
+        let pureInt = !(i < n && (p[i] == 46 || p[i] == 101 || p[i] == 69))
+        if !pureInt { while i < n && p[i] != 44 && p[i] != 125 && p[i] != 32 && p[i] != 9 && p[i] != 10 && p[i] != 13 { i += 1 } }
+        let fast = pureInt && (i - dStart) <= 18 && !(p[vStart] == 45 && i - dStart == 1 && p[dStart] == 48) && !(i - dStart > 1 && p[dStart] == 48)
+        return fast ? String(data: data[vStart..<i], encoding: .utf8).map { "n:\($0)" } : (try? JSONSerialization.jsonObject(with: data[vStart..<i], options: [.fragmentsAllowed])).flatMap { idKey($0) }
+      }
+      guard skipVal(&i) else { return nil }
+      skipWS(&i); if i < n && p[i] == 44 { i += 1; continue }; return nil
+    }
+  }
+}
+func runBrokerServer() -> Never {
+  gIsBrokerDaemon = true; ensureCacheDirReady()
+  let lockP = "\(gCacheDir)/broker.lock", pidP = "\(gCacheDir)/broker.pid", metaP = "\(gCacheDir)/broker.meta"
+  let lockFd = open(lockP, O_WRONLY | O_CREAT, 0o600)
+  guard lockFd >= 0, flock(lockFd, LOCK_EX | LOCK_NB) == 0 else { exit(0) }
+  chmod(lockP, 0o600)
+  let srv = openUnixSocket(gBrokerSocketPath, type: SOCK_STREAM, bind: true)
+  guard srv.fd >= 0, Darwin.listen(srv.fd, 64) == 0 else { if srv.fd >= 0 { close(srv.fd) }; exit(1) }
+  let srvFd = srv.fd, shutdownLock = NSLock(); var shuttingDown = false
+  writePrivateFile(pidP, "\(getpid())\n")
+  writePrivateFile(metaP, jsonString(["pid": Int(getpid()), "binSig": gBinarySignature, "socketPath": gBrokerSocketPath, "startedAt": Int(Date().timeIntervalSince1970)]) + "\n")
+  let cleanupAndExit: () -> Void = {
+    if shutdownLock.sync({ let d = shuttingDown; shuttingDown = true; return d }) { return }
+    [gBrokerSocketPath, pidP, metaP].forEach { unlink($0) }; [srvFd, lockFd].forEach { close($0) }
+    if #available(macOS 14.0, *) { WarmStreamManager.shared.stopActiveStream() }
+    _exit(0)
+  }
+  let ctrlQ = DispatchQueue(label: "mac-control.broker.control", qos: .userInteractive), idleSec = max(1.0, Double(envStr("MAC_CONTROL_BROKER_IDLE_SEC") ?? "") ?? 300.0)
+  var sources: [AnyObject] = [SIGTERM, SIGINT].map { sig in signal(sig, SIG_IGN); let src = DispatchSource.makeSignalSource(signal: sig, queue: ctrlQ); src.setEventHandler(handler: cleanupAndExit); src.resume(); return src }
+  let wd = DispatchSource.makeTimerSource(queue: ctrlQ)
+  wd.schedule(deadline: .now() + 1.0, repeating: 1.0)
+  wd.setEventHandler { let m = gCoordinator.brokerMetrics(); if m.clients == 0 && m.leases == 0 && (access(gBrokerSocketPath, F_OK) != 0 || m.idleSec >= idleSec) { cleanupAndExit() } }
+  wd.resume(); sources.append(wd); (gBrokerSources, gMainQueueRunning) = (sources, true)
+  if #available(macOS 14.0, *), CGPreflightScreenCaptureAccess() { Task.detached(priority: .utility) { _ = try? await SCFilters.build(CapTarget(rec: nil, wid: nil, disp: 1, reg: nil), scale: 1.0) } }
+  DispatchQueue(label: "mac-control.broker.accept", qos: .userInteractive).async {
+    var seq: UInt64 = 0
+    while true {
+      let cfd = Darwin.accept(srvFd, nil, nil)
+      if cfd < 0 { if errno == EINTR { continue }; break }
+      setNoSigPipe(cfd); seq &+= 1; let defaultCid = "c-\(seq)"
+      DispatchQueue.global(qos: .userInitiated).async {
+        var ctx = ClientContext.fromProcessEnv(clientId: defaultCid), registered = false
+        let reader = StdioFramer(fd: cfd)
+        defer { if registered { gCoordinator.unregisterClient(ctx.clientId) }; close(cfd) }
+        while let line = reader.readLineData() {
+          autoreleasepool {
+            guard let obj = parseJSONObject(line) else { return }
+            if obj.s("method") == "broker/hello" {
+              if registered { gCoordinator.unregisterClient(ctx.clientId) }
+              ctx = ClientContext.fromHello(obj.dict("params") ?? [:], fallbackClientId: defaultCid)
+              gCoordinator.registerClient(ctx); registered = true
+              if let idVal = obj["id"] {
+                let m = gCoordinator.brokerMetrics()
+                writeMessage(["jsonrpc": "2.0", "id": idVal, "result": ["ok": true, "clientId": ctx.clientId, "brokerPid": Int(getpid()), "binSig": gBinarySignature, "connectedClients": m.clients, "activeLeases": m.leases, "activeMutatingOps": m.mutOps, "activeForeground": m.activeFg]], style: .ndjson, fd: cfd)
+              }
+              return
+            }
+            if !registered { gCoordinator.registerClient(ctx); registered = true }
+            if let resp = buildRpcResponse(obj, ctx: ctx, shutdownHook: cleanupAndExit) { writeMessage(resp, style: .ndjson, fd: cfd) }
+          }
+        }
+      }
+    }
+    cleanupAndExit()
+  }
+  dispatchMain()
+}
+func connectOrStartBroker() -> Int32? {
+  let tryConn: () -> (fd: Int32, perm: Bool) = { let r = openUnixSocket(gBrokerSocketPath, type: SOCK_STREAM, bind: false); return (r.fd, r.err == EPERM || r.err == EACCES) }
+  let first = tryConn(); if first.fd >= 0 { return first.fd } else if first.perm { return nil }
+  ensureCacheDirReady()
+  let slFd = open("\(gCacheDir)/broker-start.lock", O_WRONLY | O_CREAT, 0o600)
+  if slFd >= 0 { _ = flock(slFd, LOCK_EX) }
+  defer { if slFd >= 0 { _ = flock(slFd, LOCK_UN); close(slFd) } }
+  let second = tryConn(); if second.fd >= 0 { return second.fd } else if second.perm { return nil }
+  let env = Dictionary(uniqueKeysWithValues: ["HOME", "PATH", "USER", "TMPDIR", "XDG_CACHE_HOME", "XDG_CONFIG_HOME", "MAC_CONTROL_SCRIPTS_DIR", "MAC_CONTROL_BIN_HASH", "MAC_CONTROL_BROKER_IDLE_SEC"].compactMap { k in ProcessInfo.processInfo.environment[k].map { (k, $0) } })
+  runProcess(CommandLine.arguments.first ?? "\(gCacheDir)/MacControlEngine", ["--broker"], env: env, wait: false)
+  let dl = nowT() + 2.0; var delay = 0.008
+  while nowT() < dl {
+    let a = tryConn(); if a.fd >= 0 { return a.fd } else if a.perm { return nil }
+    pause(delay); delay = min(0.04, delay * 1.5)
+  }
+  return nil
+}
+func openBrokerSession(clientId: String, allowRecycle: Bool) -> (fd: Int32, reader: StdioFramer)? {
+  func dial() -> (fd: Int32, reader: StdioFramer, ack: Dict)? {
+    guard let fd = connectOrStartBroker() else { return nil }
+    setNoSigPipe(fd); let reader = StdioFramer(fd: fd)
+    writeMessage(["jsonrpc": "2.0", "id": "_hello", "method": "broker/hello", "params": ["clientId": clientId, "pid": Int(getpid()), "binSig": gBinarySignature, "env": ClientContext.processEnvDict()]], style: .ndjson, fd: fd)
+    guard let line = reader.readLineData(), let ack = parseJSONObject(line)?.dict("result") else { close(fd); return nil }
+    return (fd, reader, ack)
+  }
+  guard var sess = dial() else { return nil }
+  if allowRecycle, let sig = sess.ack.str("binSig"), sig != gBinarySignature, (sess.ack.int("connectedClients") ?? 2) <= 1, (sess.ack.int("activeLeases") ?? 1) == 0, (sess.ack.int("activeMutatingOps") ?? 1) == 0, !sess.ack.bool("activeForeground") {
+    writeMessage(["jsonrpc": "2.0", "id": "_shut", "method": "broker/shutdown", "params": [:]], style: .ndjson, fd: sess.fd)
+    if sess.reader.readLineData().flatMap({ parseJSONObject($0)?.dict("result") })?.bool("stopping") == true {
+      var tv = timeval(tv_sec: 1, tv_usec: 0); setsockopt(sess.fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+      while sess.reader.readLineData() != nil {}
+      close(sess.fd); guard let next = dial() else { return nil }; sess = next
+    }
+  }
+  return (sess.fd, sess.reader)
+}
+func runThinClientOrFallback() -> Bool {
+  let cid = envStr("MAC_CONTROL_AGENT_ID").map { "\($0)-\(getpid())" } ?? "cli-\(getpid())-\(String(UUID().uuidString.prefix(6)).lowercased())"
+  guard let initial = openBrokerSession(clientId: cid, allowRecycle: true) else { return false }
+  let stateLock = NSLock(), stdoutLock = NSLock()
+  var curFd: Int32 = initial.fd, brokerAlive = true, stdinClosed = false, curDoneSem = DispatchSemaphore(value: 0), inFlight: [String: (id: Any, style: WireStyle, written: Bool)] = [:], lastStyle: WireStyle = .ndjson
+  func emitStdout(_ obj: Dict, style: WireStyle) { stdoutLock.sync { writeMessage(obj, style: style, fd: STDOUT_FILENO) } }
+  func launchReader(fd: Int32, reader: StdioFramer, doneSem: DispatchSemaphore) {
+    DispatchQueue.global(qos: .userInteractive).async {
+      while let line = reader.readLineData() {
+        autoreleasepool {
+          let k = fastExtractReplyIdKey(line) ?? parseJSONObject(line).flatMap { idKey($0["id"]) }
+          guard k != nil || parseJSONObject(line) != nil else { return }
+          let st = stateLock.sync { k.flatMap { inFlight.removeValue(forKey: $0)?.style } ?? lastStyle }
+          stdoutLock.sync { writeFrame(line, style: st, fd: STDOUT_FILENO) }
+        }
+      }
+      let orphaned: [(id: Any, style: WireStyle)] = stateLock.sync {
+        guard curFd == fd else { return [] }
+        brokerAlive = false; guard !stdinClosed else { return [] }
+        var out: [(Any, WireStyle)] = []
+        for (k, v) in inFlight where v.written { out.append((v.id, v.style)); inFlight[k] = nil }
+        return out
+      }
+      for it in orphaned { emitStdout(["jsonrpc": "2.0", "id": it.id, "error": ["code": -32000, "message": "Broker disconnected; retry will reconnect"]], style: it.style) }
+      doneSem.signal()
+    }
+  }
+  launchReader(fd: initial.fd, reader: initial.reader, doneSem: curDoneSem)
+  func ensureBrokerFd() -> Int32? {
+    let (live, oldFd, oldSem) = stateLock.sync { () -> (Int32?, Int32, DispatchSemaphore) in
+      if brokerAlive && curFd >= 0 { return (curFd, -1, curDoneSem) }
+      let r = (curFd, curDoneSem); curFd = -1; return (nil, r.0, r.1)
+    }
+    if let f = live { return f }
+    if oldFd >= 0 { Darwin.shutdown(oldFd, SHUT_RDWR); oldSem.wait(); close(oldFd) }
+    guard let next = openBrokerSession(clientId: cid, allowRecycle: false) else { return nil }
+    let nextSem = DispatchSemaphore(value: 0)
+    stateLock.sync { (curFd, curDoneSem, brokerAlive) = (next.fd, nextSem, true) }
+    launchReader(fd: next.fd, reader: next.reader, doneSem: nextSem)
+    return next.fd
+  }
+  let framer = StdioFramer()
+  while let frame = framer.readNextMessage() {
+    autoreleasepool {
+      guard let obj = parseJSONObject(frame.data) else { return }
+      let k = idKey(obj["id"]); var sent = false
+      for attempt in 0..<2 {
+        guard let fd = ensureBrokerFd() else { break }
+        stateLock.sync { lastStyle = frame.style; if let key = k, let rawId = obj["id"] { inFlight[key] = (rawId, frame.style, false) } }
+        let wrote = writeMessage(obj, style: .ndjson, fd: fd)
+        sent = stateLock.sync {
+          if wrote {
+            guard let key = k, var e = inFlight[key] else { return true }
+            if curFd == fd && brokerAlive { e.written = true; inFlight[key] = e; return true }
+            inFlight[key] = nil; return false
+          }
+          if let key = k { inFlight[key] = nil }
+          if curFd == fd { brokerAlive = false }
+          return false
+        }
+        if sent || attempt == 1 { break }
+      }
+      if !sent, let rawId = obj["id"], !(rawId is NSNull) { emitStdout(["jsonrpc": "2.0", "id": rawId, "error": ["code": -32000, "message": "Broker unavailable"]], style: frame.style) }
+    }
+  }
+  let (finalFd, finalSem) = stateLock.sync { stdinClosed = true; let r = (curFd, curDoneSem); curFd = -1; return r }
+  if finalFd >= 0 { Darwin.shutdown(finalFd, SHUT_WR); finalSem.wait(); close(finalFd) }
+  return true
+}
+
 signal(SIGPIPE, SIG_IGN)
-private let gArgs = Set(CommandLine.arguments.dropFirst())
+let gArgs = Set(CommandLine.arguments.dropFirst())
 if gArgs.contains("--self-test") {
-    let ctx = ClientContext.fromProcessEnv(clientId: "self-test")
-    writeAll(Data((jsonString(["ok": true, "status": buildStatusDict(ctx), "windowCount": listAppWindows(appFilter: nil, onScreenOnly: false).count, "toolCount": _toolSchemas.count]) + "\n").utf8)); exit(0)
+  let ctx = ClientContext.fromProcessEnv(clientId: "self-test")
+  _ = writeAllFd(STDOUT_FILENO, Data((jsonString(["ok": true, "status": buildStatusDict(ctx), "windowCount": listAppWindows(appFilter: nil, onScreenOnly: false).count, "toolCount": _toolSchemas.count]) + "\n").utf8))
+  exit(0)
 }
 if gArgs.contains("--warm-ocr") {
-    if let ctx = makeBGRXContext(320, 80) {
-        ctx.setFillColor(NSColor.white.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: 320, height: 80))
-        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
-        ("Warm 预热" as NSString).draw(at: NSPoint(x: 20, y: 24), withAttributes: [.font: NSFont.systemFont(ofSize: 28), .foregroundColor: NSColor.black])
-        if let img = ctx.makeImage() { for fast in [false, true] { _ = runVisionOcr(img, logicalW: 320, logicalH: 80, fast: fast) } }
-    }
-    exit(0)
+  if let ctx = makeBGRXContext(320, 80) {
+    ctx.setFillColor(NSColor.white.cgColor); ctx.fill(CGRect(x: 0, y: 0, width: 320, height: 80))
+    NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+    ("Warm 预热" as NSString).draw(at: NSPoint(x: 20, y: 24), withAttributes: [.font: NSFont.systemFont(ofSize: 28), .foregroundColor: NSColor.black])
+    if let img = ctx.makeImage() { for fast in [false, true] { _ = runVisionOcr(img, lw: 320, lh: 80, fast: fast) } }
+  }
+  exit(0)
 }
 if gArgs.contains("--eval") {
-    let frames = FrameHashCache()
-    while let l = readLine(), let q = parseJSONObject(Data(l.utf8)) {
-        var out: Any = NSNull()
-        switch q.low("fn") {
-        case "chunks": out = utf16Chunks(q["text"] as? String ?? "")
-        case "crop": let c = computeCropRect(q.int("w") ?? 1, q.int("h") ?? 1, q.int("lw") ?? 1, q.int("lh") ?? 1, q["region"] as? [String: Any]); if let r = c.pxRect { out = [r.minX, r.minY, r.width, r.height] }
-        case "frame": let r = frames.check(key: "k", hash: UInt64(q.str("hash") ?? "", radix: 16) ?? 0, exact: UInt64(q.str("hash") ?? "", radix: 16), mayskip: q.bool("skip")); out = [r.changed, r.contentChanged]
-        case "destructive": out = isDestructiveText(q["text"] as? String ?? "")
-        case "match": out = matchOcrHit((q["texts"] as? [String] ?? []).enumerated().map { OcrHit(text: $1, cx: $0, cy: 0, frame: [:], confidence: 1) }, query: q["query"] as? String ?? "", exact: q.bool("exact"))?.cx ?? -1
-        case "compact": out = compactAxNodes(q["nodes"] as? [[String: Any]] ?? [], verbose: q.bool("verbose"))
-        case "ax_lines": out = formatAxLines(q["nodes"] as? [[String: Any]] ?? [])
-        case "obs_diff":
-            let d = computeCompactLineDiff(prev: q["prev"] as? [String] ?? [], cur: q["cur"] as? [String] ?? [], stripRef: q.bool("strip_ref", true))
-            out = ["added": d.added, "removed": d.removed, "unchanged": d.unchanged]
-        case "interpolate": out = interpolateParams(q["value"] ?? "", params: q["params"] as? [String: Any] ?? [:])
-        case "template_match":
-            let h = (q["haystack"] as? [Int] ?? []).map { UInt8(clamping: $0) }, n = (q["needle"] as? [Int] ?? []).map { UInt8(clamping: $0) }
-            if let hit = matchTemplateGray(haystack: h, hw: q.int("hw") ?? 0, hh: q.int("hh") ?? 0, needle: n, nw: q.int("nw") ?? 0, nh: q.int("nh") ?? 0, minScore: q.dbl("min_score") ?? 0.85) {
-                out = ["matched": true, "score": round(hit.score * 1000) / 1000, "x": hit.x, "y": hit.y]
-            } else { out = ["matched": false] }
-        case "scancode":
-            if let seq = encodeAsciiScancodes(q["text"] as? String ?? "") { out = seq.map { ["kc": Int($0.keyCode), "sh": $0.shift] } }
-            else { out = NSNull() }
-        case "is_remote_desktop": out = isRemoteDesktopApp(pid: 0, appName: q["app"] as? String ?? "")
-        case "lease_conflict":
-            let a = LeaseSpec(scope: q.low("scope_a"), pid: q.i32("pid_a") ?? 0, windowId: q.int("wid_a") ?? 0)
-            let b = LeaseSpec(scope: q.low("scope_b"), pid: q.i32("pid_b") ?? 0, windowId: q.int("wid_b") ?? 0)
-            out = leasesConflict(a, b)
-        default: break
-        }
-        print(jsonString(["out": out]))
+  let frames = FrameHashCache()
+  while let l = readLine(), let q = parseJSONObject(Data(l.utf8)) {
+    var out: Any = NSNull()
+    switch q.low("fn") {
+    case "chunks": out = utf16Chunks(q.s("text") ?? "")
+    case "crop": let c = computeCropRect(q.int("w") ?? 1, q.int("h") ?? 1, q.int("lw") ?? 1, q.int("lh") ?? 1, q.dict("region")); if let r = c.pxRect { out = [r.minX, r.minY, r.width, r.height] }
+    case "frame": let h = UInt64(q.str("hash") ?? "", radix: 16); let r = frames.check(key: "k", hash: h ?? 0, exact: h, mayskip: q.bool("skip")); out = [r.changed, r.contentChanged]
+    case "destructive": out = isDestructiveText(q.s("text") ?? "")
+    case "match": out = matchOcrHit((q["texts"] as? [String] ?? []).enumerated().map { OcrHit(text: $1, cx: $0, cy: 0, frame: [:], confidence: 1) }, query: q.s("query") ?? "", exact: q.bool("exact"))?.cx ?? -1
+    case "compact": out = compactAxNodes(q.arr("nodes") ?? [], verbose: q.bool("verbose"))
+    case "ax_lines": out = formatAxLines(q.arr("nodes") ?? [])
+    case "obs_diff": let d = computeCompactLineDiff(prev: q["prev"] as? [String] ?? [], cur: q["cur"] as? [String] ?? [], stripRef: q.bool("strip_ref", true)); out = ["added": d.added, "removed": d.removed, "unchanged": d.unchanged]
+    case "interpolate": out = interpolateParams(q["value"] ?? "", params: q.dict("params") ?? [:])
+    case "template_match":
+      let h = (q["haystack"] as? [Int] ?? []).map { UInt8(clamping: $0) }, n = (q["needle"] as? [Int] ?? []).map { UInt8(clamping: $0) }
+      out = matchTemplateGray(haystack: h, hw: q.int("hw") ?? 0, hh: q.int("hh") ?? 0, needle: n, nw: q.int("nw") ?? 0, nh: q.int("nh") ?? 0, minScore: q.dbl("min_score") ?? 0.85).map { ["matched": true, "score": round($0.score * 1000) / 1000, "x": $0.x, "y": $0.y] } ?? ["matched": false]
+    case "scancode": out = encodeAsciiScancodes(q.s("text") ?? "").map { $0.map { ["kc": Int($0.keyCode), "sh": $0.shift] } } ?? NSNull()
+    case "is_remote_desktop": out = isRemoteDesktopApp(pid: 0, appName: q.s("app") ?? "")
+    case "lease_conflict": out = leasesConflict(LeaseSpec(scope: q.low("scope_a"), pid: q.i32("pid_a") ?? 0, windowId: q.int("wid_a") ?? 0), LeaseSpec(scope: q.low("scope_b"), pid: q.i32("pid_b") ?? 0, windowId: q.int("wid_b") ?? 0))
+    case "reply_id": out = fastExtractReplyIdKey(Data((q.s("raw") ?? "").utf8)) ?? NSNull()
+    default: break
     }
-    exit(0)
+    print(jsonString(["out": out]))
+  }
+  exit(0)
 }
 if gArgs.contains("--broker") { runBrokerServer() }
-
-private let useBroker = !gArgs.contains("--standalone") && !["0", "false", "off", "no"].contains(envLow("MAC_CONTROL_BROKER"))
+let useBroker = !gArgs.contains("--standalone") && !["0", "false", "off", "no"].contains((envStr("MAC_CONTROL_BROKER") ?? "").lowercased())
 if useBroker && runThinClientOrFallback() { exit(0) }
-
-// Standalone stdio fallback (used when MAC_CONTROL_BROKER=0, --standalone, or sandbox blocks AF_UNIX)
-private let standaloneCtx = ClientContext.fromProcessEnv(clientId: "standalone")
+let standaloneCtx = ClientContext.fromProcessEnv(clientId: "standalone")
 gCoordinator.registerClient(standaloneCtx)
-private let framer = StdioFramer()
+let framer = StdioFramer()
 while let frame = framer.readNextMessage() {
-    autoreleasepool {
-        if let obj = parseJSONObject(frame.data), let resp = buildRpcResponse(obj, ctx: standaloneCtx) {
-            writeMessage(resp, style: frame.style)
-        }
-    }
+  autoreleasepool { if let obj = parseJSONObject(frame.data), let resp = buildRpcResponse(obj, ctx: standaloneCtx) { writeMessage(resp, style: frame.style) } }
 }
 gCoordinator.unregisterClient(standaloneCtx.clientId)

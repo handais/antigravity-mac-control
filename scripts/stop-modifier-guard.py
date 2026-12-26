@@ -1,91 +1,48 @@
 #!/usr/bin/env python3
 """Antigravity Stop hook: release stuck macOS modifier keys only when GUI automation occurred."""
-import json, os, socket, stat, sys, time
+from contextlib import suppress
+import json, os, socket, sys, time
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if SCRIPT_DIR not in sys.path: sys.path.insert(0, SCRIPT_DIR)
+import hud
 _SESSION_END_FULL = b'{"event":"session_end","title":"\xe2\x9c\x93 \xe6\x93\x8d\xe6\x8e\xa7\xe5\xae\x8c\xe6\x88\x90","status":"done"}'
-_SESSION_END_QUIET = b'{"event":"session_end","title":"\xe2\x9c\x93 \xe6\x93\x8d\xe6\x8e\xa7\xe5\xae\x8c\xe6\x88\x90","status":"done","quiet":true}'
+_SESSION_END_QUIET = _SESSION_END_FULL[:-1] + b',"quiet":true}'
+_fnv1a_hex = hud.fnv1a_hex
+_resolve_socket_path_fast = lambda cdir, name="hud.sock": hud.resolve_socket_path(cdir, name, create=False)
 def _peek_gui_activity_fast(cdir, max_age_sec=600.0):
     path = os.path.join(cdir, "last-gui-activity")
-    try: st = os.stat(path)
+    try: age = time.time() - os.stat(path).st_mtime
     except OSError: return "missing", path
-    age = time.time() - st.st_mtime
-    return ("fresh" if 0.0 <= age <= float(max_age_sec) else "stale"), path
-def _consume_gui_activity_fast(max_age_sec=600.0):
-    cdir = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "antigravity-mac-control")
-    status, path = _peek_gui_activity_fast(cdir, max_age_sec=max_age_sec)
-    if status == "missing": return False, cdir
-    try: os.unlink(path)
-    except OSError: pass
-    return status == "fresh", cdir
-def _fnv1a_hex(s):
-    h = 14695981039346656037
-    for b in s.encode("utf-8"): h = ((h ^ b) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
-    return f"{h & 0xFFFFFFFFFFFF:012x}"
-def _resolve_socket_path_fast(cdir, name="hud.sock"):
-    cdir = os.path.normpath(cdir)
-    cand = os.path.join(cdir, name)
-    if len(cand.encode("utf-8")) < 100: return cand
-    base = None
-    try: base = os.confstr(65537)  # _CS_DARWIN_USER_TEMP_DIR, as in hud.py
-    except (OSError, ValueError): pass
-    sdir = os.path.join((base or "/tmp").rstrip(os.sep), f"ag-mc-{os.getuid()}")
-    try:
-        st = os.lstat(sdir)
-        if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode) or st.st_uid != os.getuid(): return ""
-    except OSError: return ""
-    return os.path.join(sdir, f"b-{_fnv1a_hex(cdir)}.sock" if name == "broker.sock" else name)
+    return ("fresh" if -0.5 <= age <= float(max_age_sec) else "stale"), path
 def _other_agents_busy(cdir):
-    sock_path = _resolve_socket_path_fast(cdir, "broker.sock")
-    if not sock_path or not os.path.exists(sock_path): return False
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    try:
-        s.settimeout(0.15); s.connect(sock_path)
-        s.sendall(b'{"jsonrpc":"2.0","id":1,"method":"broker/status","params":{}}\n')
-        buf, scan = bytearray(), 0
-        while (nl := buf.find(b"\n", scan)) < 0 and len(buf) < 65536:
-            scan = len(buf)
-            chunk = s.recv(4096)
-            if not chunk: break
-            buf += chunk
-        line = bytes(memoryview(buf)[:nl]) if nl >= 0 else bytes(buf)
-        res = json.loads(line).get("result") or {}
-        return bool(res.get("activeMutatingOps", 0) > 0 or res.get("activeForeground") or res.get("activeLeases", 0) > 0)
-    except Exception: return False
-    finally: s.close()
+    if not (sp := _resolve_socket_path_fast(cdir, "broker.sock")) or not os.path.exists(sp): return False
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+        with suppress(Exception):
+            s.settimeout(0.15); s.connect(sp); s.sendall(b'{"jsonrpc":"2.0","id":1,"method":"broker/status","params":{}}\n')
+            buf = bytearray(); line = hud.read_ndjson_line(buf, lambda: s.recv(4096), 65536)
+            res = json.loads(line if line is not None else bytes(buf)).get("result") or {}
+            return bool(res.get("activeMutatingOps", 0) > 0 or res.get("activeForeground") or res.get("activeLeases", 0) > 0)
+    return False
 def _is_quiet_mode():
-    em = os.environ.get("MAC_CONTROL_HUD_MODE", "").strip().lower()
-    if em in ("quiet", "full"): return em == "quiet"
-    try:
-        with open(os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), "antigravity-mac-control", "hud.json"), "r", encoding="utf-8") as f:
-            return str(json.load(f).get("mode", "")).strip().lower() == "quiet"
-    except Exception: return False
+    em = hud._norm(os.environ.get("MAC_CONTROL_HUD_MODE"))
+    return (em == "quiet") if em in ("quiet", "full") else (hud._read_config(hud.get_config_file()).get("mode") == "quiet")
 def _notify_hud_session_end(sock_path, quiet=False):
-    if os.environ.get("MAC_CONTROL_HUD", "").strip().lower() in ("0", "false", "off", "no") or not sock_path or not os.path.exists(sock_path): return
-    s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
-    try: s.setblocking(False); s.sendto(_SESSION_END_QUIET if quiet else _SESSION_END_FULL, sock_path)
-    except OSError: pass
-    finally: s.close()
-
+    if hud.env_off("MAC_CONTROL_HUD") or not sock_path or not os.path.exists(sock_path): return
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s, suppress(OSError):
+        s.setblocking(False); s.sendto(_SESSION_END_QUIET if quiet else _SESSION_END_FULL, sock_path)
 def main():
     p = {}
     if sys.stdin is not None and not sys.stdin.isatty():
-        try: raw = sys.stdin.read(); d = json.loads(raw) if raw.strip() else {}; p = d if isinstance(d, dict) else {}
-        except Exception: pass
+        with suppress(Exception):
+            if isinstance(d := json.loads(raw) if (raw := sys.stdin.read()).strip() else {}, dict): p = d
     try:
-        if p.get("continuationActive") is True or p.get("continuation_active") is True or p.get("fullyIdle") is False or p.get("fully_idle") is False: return
+        if any(p.get(k) is True for k in ("continuationActive", "continuation_active")) or any(p.get(k) is False for k in ("fullyIdle", "fully_idle")): return
         if sys.platform == "darwin":
-            cdir = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"), "antigravity-mac-control")
-            status, marker = _peek_gui_activity_fast(cdir)
-            if status == "missing": return
-            if _other_agents_busy(cdir): return
-            try: os.unlink(marker)
-            except OSError: pass
+            cdir = hud.get_cache_dir(); status, marker = _peek_gui_activity_fast(cdir)
+            if status == "missing" or _other_agents_busy(cdir): return
+            with suppress(OSError): os.unlink(marker)
             if status != "fresh": return
-            import importlib.util
-            spec = importlib.util.spec_from_file_location("reset_modifiers", os.path.join(SCRIPT_DIR, "reset-modifiers.py"))
-            if spec and spec.loader:
-                mod = importlib.util.module_from_spec(spec); spec.loader.exec_module(mod)
-                mod.check_and_reset(check_only=False, force=True)
+            if (mod := hud.load_reset_mod()) is not None: mod.check_and_reset(check_only=False, force=True)
             _notify_hud_session_end(_resolve_socket_path_fast(cdir), quiet=_is_quiet_mode())
     except Exception as exc: print(f"[mac-control-modifier-guard] Ignored error: {exc}", file=sys.stderr)
     finally: sys.stdout.write("{}\n"); sys.stdout.flush()
